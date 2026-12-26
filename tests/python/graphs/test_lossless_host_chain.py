@@ -8,6 +8,7 @@ the finite run ends by the drained rule (the ``DrainedCondition`` terms for this
 from __future__ import annotations
 
 import time
+from importlib.util import find_spec
 
 import holoscan as hs
 import numpy as np
@@ -106,17 +107,28 @@ class PacketFeed(hs.Operator):
         st.eof = self._next == len(payloads) and not self._pending
 
 
-def test_every_message_reaches_the_bars_and_the_run_drains():
+@pytest.mark.parametrize("native", [False, True])
+def test_every_message_reaches_the_bars_and_the_run_drains(native):
+    if native and find_spec("holoscan_finance._perfecthash_cpu") is None:
+        pytest.skip("needs FINANCE_PERFECTHASH_CPU")
     payloads = replay_units(PACKETS)
     messages = sum(packet_count(p) for p in payloads)  # header count: every SBE entry
     ingest, bars_stats, knob = IngestStats(), BarsStats(), directory()
     g = hs.Graph("host_chain", default_clock=hs.RealtimeClock)
     source = g.op(PacketFeed, "source", payloads=Ref(payloads), stats=Ref(ingest))
-    decode = g.op(SbeDecodeOp, "decode", directory=Ref(knob), stats=Ref(ingest))
+    decode = g.op(
+        SbeDecodeOp,
+        "decode",
+        cpu_native=native,
+        native_threads=4 if native else 1,
+        directory=Ref(knob),
+        stats=Ref(ingest),
+    )
     bars = g.op(
         QuoteBarsOp,
         "bars",
-        backend="cpu",
+        backend="cpu-native" if native else "cpu",
+        native_threads=4 if native else 1,
         emit_windows=False,
         directory=Ref(knob),
         stats=Ref(bars_stats),

@@ -4,7 +4,7 @@
 
 Finite and NIC-free: the run stops when every packet is decoded and every bar is built. With --check
 the same decoded stream also feeds QuoteBarsOp(backend="cpu"), and every GPU window is compared with
-its CPU twin: one operator class, two backends, one graph.
+its CPU twin. Add --cpu-native to accelerate the CPU twin and the post-run host reference.
 """
 
 from __future__ import annotations
@@ -68,7 +68,8 @@ def compose(args, ctx: BenchContext) -> tuple[hs.Graph, Lanes]:
         ref_bars = g.op(
             QuoteBarsOp,
             "ref_bars",
-            backend="cpu",
+            backend="cpu-native" if args.cpu_native else "cpu",
+            native_threads=args.native_threads,
             **ctx.settings.as_params(),
             gpu_device=args.gpu_device,
             directory=directory,

@@ -1,9 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""``QuoteBarsOp``: event-time quote bars on the GPU (device-resident) or with NumPy.
+"""``QuoteBarsOp``: event-time quote bars on the GPU, with NumPy or with native CPU workers.
 
 Ports: ``events`` (in: ``list[GpuReplayBatch]`` from the GPU sources, ``list[ReplayBatch]``
-from ``SbeDecodeOp``) -> ``window`` (out, ``BarWindow``; only with ``emit_windows``). Edges:
+or ``list[NativeBatch]`` from ``SbeDecodeOp``) -> ``window`` (out, ``BarWindow``, only with
+``emit_windows``). Edges:
 in, ``lossless(4)`` from a GPU source or ``lossless(16)`` from decode, same lane; out,
 ``LATEST`` to risk in another lane (bars never block on analytics) or ``lossless(64)`` to a
 same-lane sink when every window matters. Lane: the source's (``ingest``). A new directory
@@ -39,8 +40,11 @@ class QuoteBarsOp(hs.Operator):
     window = hs.Output("window", hs.pyobject)
 
     backend = hs.Param(
-        "gpu", allowed=["gpu", "cpu"], description="gpu: GpuQuoteBars; cpu: QuoteBars"
+        "gpu",
+        allowed=["gpu", "cpu", "cpu-native"],
+        description="gpu: GpuQuoteBars, cpu: QuoteBars, cpu-native: NativeQuoteBars",
     )
+    native_threads = hs.Param(1, range=(1, 256), description="workers for cpu-native bars")
     bar_seconds = hs.Param(5, description="bar length; the five bar Params follow BarSettings")
     window_seconds = hs.Param(300)
     stale_seconds = hs.Param(30)
@@ -79,7 +83,12 @@ class QuoteBarsOp(hs.Operator):
             cp.cuda.Device(self.gpu_device).use()
             if self.warmup:
                 warm_bars_kernels(settings.as_params(), self.gpu_device)
-        self._builder = BarBuilder(settings, backend=self.backend, gpu_device=self.gpu_device)
+        self._builder = BarBuilder(
+            settings,
+            backend=self.backend,
+            gpu_device=self.gpu_device,
+            native_threads=self.native_threads,
+        )
         self._snapshot_ns = self.snapshot_period_ms * 1_000_000
         self._snapshot_due = 0
 

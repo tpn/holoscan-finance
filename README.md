@@ -14,6 +14,8 @@ a Holoscan application.
 Market data → Decode → Quote bars → Rolling risk → Dashboard or benchmark report
 ```
 
+See the [optional native CPU replay prototype](docs/NATIVE_CPU.md) for PerfectHash decoding, multi-core bars and validation.
+
 ## What you can run
 
 | Application | Use it to |

@@ -111,6 +111,7 @@ class UdpPacketSourceOp(_HostPacketSourceBase):
     """Kernel UDP socket receive (thread ``udp-drain``); runs anywhere."""
 
     host = hs.Param("127.0.0.1", description="address to bind")
+    cpu_native = hs.Param(False, description="receive and frame UDP bursts with recvmmsg")
     recv_buf = hs.Param(1 << 26, range=(65536, 1 << 30), description="SO_RCVBUF bytes")
 
     def start(self) -> None:
@@ -119,6 +120,7 @@ class UdpPacketSourceOp(_HostPacketSourceBase):
             host=self.host,
             port=self.port,
             recv_buf=self.recv_buf,
+            cpu_native=self.cpu_native,
             ring_size=self.ring_size,
             keep_alive=self.keep_alive,
             recv_timeout_s=self.recv_timeout_s,
