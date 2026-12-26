@@ -3,7 +3,7 @@
 """GPU SBE (FIX Simple Binary Encoding) decode and encode, bit-compatible with ``equity.mapping``.
 
 Decode. Packets arrive as a device-resident slot buffer (one UDP payload per 2 KiB row).
-``sbe_decode`` runs one warp per packet and one lane per entry: the entries are fixed 48-octet
+``sbe_decode`` runs one warp per packet and one lane per entry: the entries use 48-octet (v0) or 56-octet (v1)
 blocks on 8-octet boundaries, so every field is one aligned little-endian load, the lanes
 validate their entries in parallel (``decode_packet``'s rules), one warp vote rejects the
 packet if any entry fails, and the lanes write the observations straight into the final
@@ -133,7 +133,7 @@ extern "C" __global__ void sbe_inspect(
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     u32 count; i64 seq; int eoff, elen;
-    const int L = lens[i];
+    const int L = lens[i] <= stride ? lens[i] : -1;
     const bool ok = packet_frame_ok(slots + (size_t)i * stride, L, &count, &seq, &eoff, &elen);
     i64* h = header + (size_t)i * HEADER_COLS;
     h[H_LEN] = L; h[H_PORT] = -1; h[2] = 0; h[H_STATUS] = ok ? 0 : 1; h[H_COUNT] = count; h[H_SEQ] = seq;
@@ -173,6 +173,9 @@ extern "C" __global__ void sbe_offsets(
 // write their observations at offsets[i] (offsets nullptr: validate only). results is
 // int64 x 4 rows of n: status, observations, entry count, sequence.
 extern "C" __global__ void sbe_decode(
+#ifdef HF_ROUTING
+    const DirectoryEpoch epoch,
+#endif
     const u8* __restrict__ slots, const int stride, const i64* __restrict__ header,
     const u8* __restrict__ keep, const i64 sender_port, const int n,
     const u64 midnight_ns, const u32 universe, const i64* __restrict__ offsets,
@@ -186,11 +189,19 @@ extern "C" __global__ void sbe_decode(
     if (i >= n) return;  // warp-uniform: every lane of a live warp reaches the votes below
     const u8* d = slots + (size_t)i * stride;
     const i64* h = header + (size_t)i * HEADER_COLS;
-    const int L = (int)h[H_LEN];
+    const int L = h[H_LEN] >= 0 && h[H_LEN] <= stride ? (int)h[H_LEN] : -1;
     u32 count; i64 seq; int eoff, elen;
     const bool framed = packet_frame_ok(d, L, &count, &seq, &eoff, &elen);
     int st = framed ? 0 : 1;
     if (framed && (i64)L != (i64)eoff + (i64)count * (i64)elen) st = 2;  // parse_packet: trailing octets
+    const bool write = offsets != nullptr && emitted(h, keep, sender_port, i);
+#ifdef HF_ROUTING
+    // Profile selection is explicit. A later aligned stride may add tail fields.
+    if (!st && (ld16(d + 6) < 1 || elen < SBE_ENTRY_BLOCK_V1)) st = 2;
+    if (write && (offsets[i] < 0 || offsets[i + 1] - offsets[i] != count ||
+                  offsets[i + 1] > epoch.Capacity || !framed)) st = 3;
+    u32 unknown = 0, additions = 0;
+#endif
     if (st == 0) {
         // decode_packet: every entry's type, status, time, instrument and order.
         bool bad = false;
@@ -202,12 +213,34 @@ extern "C" __global__ void sbe_decode(
             const bool known = s == HALT || s == READY;
             bad |= k < KIND_QUOTE || k > KIND_STATUS || !(known || s == SBE_STATUS_NULL) ||
                    (k == KIND_STATUS && !known) || t < midnight_ns ||
-                   t >= midnight_ns + SBE_DAY_NS || id >= universe ||
+                   t >= midnight_ns + SBE_DAY_NS ||
                    (j > 0u && t < ld64(e - elen + SBE_E_TRANSACTTIME));
+#ifdef HF_ROUTING
+            const u64 key = ld64(e + SBE_E_INSTRUMENTKEY);
+            const auto& view = (u64)seq + j < epoch.Sequence ? epoch.Before : epoch.After;
+            const u32 book = view.Find(key);
+            bad |= id != SBE_SECURITY_ID_NULL || key == SBE_INSTRUMENT_KEY_NULL ||
+                   (book == 0xffffffffu && epoch.RejectUnknown);
+            unknown += book == 0xffffffffu;
+            additions += book != 0xffffffffu && book >= epoch.Before.Index.Count;
+            // Write once. The packet vote below invalidates the entire range on error.
+            if (write) sym[offsets[i] + j] = book;
+#else
+            bad |= id >= universe || id == SBE_SECURITY_ID_NULL;
+#endif
         }
         if (__any_sync(0xffffffffu, bad)) st = 2;
     }
-    const bool write = offsets != nullptr && emitted(h, keep, sender_port, i);
+#ifdef HF_ROUTING
+    for (int step = 16; step; step >>= 1) {
+        unknown += __shfl_down_sync(0xffffffffu, unknown, step);
+        additions += __shfl_down_sync(0xffffffffu, additions, step);
+    }
+    if (!lane) {
+        results[4 * n + i] = write ? unknown : 0;
+        results[5 * n + i] = write && !st ? additions : 0;
+    }
+#endif
     if (st == 0 && write) {
         const i64 base = offsets[i];
         const double NaN = nan_value();
@@ -221,7 +254,9 @@ extern "C" __global__ void sbe_decode(
             const u32 bs = ld32(e + SBE_E_BIDSIZE), as = ld32(e + SBE_E_OFFERSIZE);
             const u32 lq = ld32(e + SBE_E_LASTQTY);
             ts[o] = (i64)ld64(e + SBE_E_TRANSACTTIME);
+#ifndef HF_ROUTING
             sym[o] = ld16(e + SBE_E_SECURITYID);
+#endif
             kind[o] = (u8)k;
             flags[o] = e[SBE_E_SECURITYTRADINGSTATUS] == HALT ? (u8)HALTED_FLAG : (u8)0;
             bid[o] = q && bm != SBE_PRICE_NULL ? price_from_wire(bm) : NaN;
@@ -329,7 +364,7 @@ extern "C" __global__ void sbe_encode(
     const u32 kd = kind[r];
     if (kd < KIND_QUOTE || kd > KIND_STATUS) err |= ERR_KIND;
     const u32 id = sym[r];
-    if (id > 0xFFFFu) err |= ERR_SYMBOL;
+    if (id >= 0xFFFFu) err |= ERR_SYMBOL;
     const bool q = kd == KIND_QUOTE, tr = kd == KIND_TRADE;
     const i64 bm = q ? price_to_wire(bid[r], &err) : SBE_PRICE_NULL;
     const i64 am = q ? price_to_wire(ask[r], &err) : SBE_PRICE_NULL;
@@ -422,6 +457,8 @@ class DecodedPackets:
     sequence: np.ndarray  # uint64, sequence number of the first entry
     offsets: np.ndarray  # int64 exclusive prefix of kept events
     columns: dict  # device arrays, one entry per observation field
+    unknown: int = 0  # missing non-member keys
+    additions: int = 0  # accepted observations from the new suffix
 
     @property
     def total_events(self):
@@ -494,7 +531,7 @@ def _offsets(counts):
 
 def decode_packets(
     slots, lens=None, *, midnight_ns, universe, keep=None, header=None, sender_port=-1,
-    max_events=None
+    max_events=None, router=None
 ):  # fmt: skip
     """Decode a device slot buffer (one packet per row).
 
@@ -504,9 +541,38 @@ def decode_packets(
     packet, host or device) holds; the others, and the packets a content rule rejects, emit
     no observations. ``max_events`` (host) bounds the emitted entries, as the sources know it
     from the header, and saves the device-to-host read of the exact total. One scan launch,
-    one decode launch and one device-to-host copy of the per-packet results per call."""
+    one decode launch and one device-to-host copy of the per-packet results per call.
+
+    With a CompactPilot router the source expects v1. DropUnknownObservation
+    retains a UINT32_MAX tombstone in wire order for sequence accounting.
+    Both bar backends ignore these lanes."""
     import cupy as cp
 
+    if router is not None:
+        # The native launch receives raw pointers. Check the array ABI before
+        # either the framing pass or the prefix scan can read the inputs.
+        def check(array, dtype, shape):
+            if (
+                not isinstance(array, cp.ndarray)
+                or array.device.id != cp.cuda.runtime.getDevice()
+                or array.dtype != dtype
+                or array.shape != shape
+                or not array.flags.c_contiguous
+                or array.data.ptr % array.itemsize
+            ):
+                raise ValueError("invalid SBE device buffer")
+
+        if slots.ndim != 2 or slots.shape[1] % 8 or slots.data.ptr % 8:
+            raise ValueError("SBE slots require 8-byte alignment")
+        check(slots, cp.uint8, slots.shape)
+        n = slots.shape[0]
+        if header is None:
+            check(lens, cp.int32, (n,))
+        else:
+            check(header, cp.int64, (n, HEADER_COLS))
+        if keep is not None:
+            keep = cp.asarray(keep, dtype=cp.bool_, order="C")
+            check(keep, cp.bool_, (n,))
     if header is None:
         header = inspect_packets(slots, lens)
     n = int(header.shape[0])
@@ -515,7 +581,7 @@ def decode_packets(
     keep_d = keep.view(cp.uint8) if keep is not None else np.uint64(0)
     port = np.int64(sender_port)
     offsets_d = cp.empty(n + 1, cp.int64)
-    results = cp.empty((4, n), cp.int64)
+    results = cp.empty((4 if router is None else 6, n), cp.int64)
     if not n:
         return DecodedPackets(
             *(np.zeros(0, dt) for dt in (np.int32,) * 3 + (np.uint64, np.int64)), _columns(0)
@@ -524,27 +590,35 @@ def decode_packets(
     k.get_function("sbe_offsets")((1,), (1024,), (header, keep_d, port, np.int32(n), offsets_d))
     total = int(offsets_d[n].get()) if max_events is None else int(max_events)
     columns = _columns(total)
-    k.get_function("sbe_decode")(
-        ((n + _PACKETS_PER_BLOCK - 1) // _PACKETS_PER_BLOCK,),
-        (_WARP * _PACKETS_PER_BLOCK,),
-        (
-            slots,
-            np.int32(slots.shape[1]),
-            header,
-            keep_d,
-            port,
-            np.int32(n),
-            np.uint64(midnight_ns),
-            np.uint32(universe),
-            offsets_d if total else np.uint64(0),
-            results,
-            *(columns[name] for name, _ in FIELDS),
-        ),
+    args = (
+        slots,
+        np.int32(slots.shape[1]),
+        header,
+        keep_d,
+        port,
+        np.int32(n),
+        np.uint64(midnight_ns),
+        np.uint32(universe),
+        offsets_d if total or router is not None else np.uint64(0),
+        results,
+        *(columns[name] for name, _ in FIELDS),
     )
-    status, nev, wire, seq = results.get()  # the one synchronizing copy
+    if router is None:
+        k.get_function("sbe_decode")(
+            ((n + _PACKETS_PER_BLOCK - 1) // _PACKETS_PER_BLOCK,),
+            (_WARP * _PACKETS_PER_BLOCK,),
+            args,
+        )
+    else:
+        if universe != router.capacity:
+            raise ValueError("directory capacity does not match book universe")
+        epoch = router.snapshot()  # hold immutable images through results.get()
+        epoch.launch(args, total)
+    status, nev, wire, seq, *routing = results.get()
+    if routing and (status == 3).any():
+        raise ValueError("inconsistent SBE header or max_events bound")
     status, nev, wire = (x.astype(np.int32) for x in (status, nev, wire))
     emitted_total = int(nev.sum())
-    dev_offsets = None
     if ((status == 2) & (wire > 0)).any():
         # A content reject among the emitted packets leaves a hole: squeeze it out (malformed
         # input only; the host side of the emission rule is needed just here).
@@ -556,10 +630,16 @@ def decode_packets(
                 keep_ev[dev_offsets[i] : dev_offsets[i + 1]] = False
             index = cp.asarray(np.flatnonzero(keep_ev))
             columns = {name: col[index] for name, col in columns.items()}
-    if dev_offsets is None and emitted_total < total:
+    if emitted_total < total:
         columns = {name: col[:emitted_total] for name, col in columns.items()}
     return DecodedPackets(
-        status, nev, wire, seq.view(np.uint64), _offsets(nev.astype(np.int64)), columns
+        status,
+        nev,
+        wire,
+        seq.view(np.uint64),
+        _offsets(nev.astype(np.int64)),
+        columns,
+        *(int(row.sum()) for row in routing),
     )
 
 

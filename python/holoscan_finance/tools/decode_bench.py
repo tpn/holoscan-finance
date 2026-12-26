@@ -12,6 +12,10 @@ live sources do. "Decode + bars" adds the quote-bar stage each path uses: NumPy
 "Encode" packs the tape's observations into packets: ``pack_units`` (NumPy) from host
 rows, ``encode_units`` (CUDA) from device columns, the packets staying in each one's memory.
 
+V1 tapes benchmark GPU decode with inline CompactPilot routing, then decode with bars.
+Directory construction and publication are outside both timers. ``--risk-mode`` selects
+the bar-close implementation. This benchmark does not time covariance.
+
 Warm-up (numba/CUDA compilation) runs before timing. This measures the decode, bars and
 encode stages only; the live ingest ceiling also includes receive, scheduling and
 analytics, so do not compare these numbers with live packets/s figures.
@@ -32,7 +36,15 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ..equity.mapping import MAX_PACKET_EVENTS, day_start_ns, decode_packet, pack_units
+from ..equity.manifest import validate_manifest
+from ..equity.mapping import (
+    MAX_PACKET_EVENTS,
+    PROTOCOL,
+    TIMEZONE,
+    day_start_ns,
+    decode_packet,
+    pack_units,
+)
 from ..equity.tape import open_tape
 from ..marketdata.bars import QuoteBars
 from ..marketdata.framing import PcapFrames
@@ -42,6 +54,7 @@ from ..settings import BarSettings
 
 if TYPE_CHECKING:
     from ..marketdata.gpu_bars import GpuQuoteBars
+    from ..marketdata.routing import CompactPilot
 
 SETTINGS = BarSettings().as_params()
 NATIVE = EVENT_DTYPE.newbyteorder("=")
@@ -66,8 +79,9 @@ def run_python(
     universe: int,
     symbols: list[str],
     bars: bool,
+    risk_mode: str = "dense",
 ) -> tuple[float, QuoteBars | None]:
-    qb = QuoteBars(symbols, **SETTINGS) if bars else None
+    qb = QuoteBars(symbols, risk_mode=risk_mode, **SETTINGS) if bars else None
     t0 = time.perf_counter()
     for a, b in groups:
         batches = [
@@ -104,6 +118,7 @@ def run_cpu(
     symbols: list[str],
     threads: int,
     bars: bool,
+    risk_mode: str = "dense",
 ) -> tuple[float, QuoteBars | None]:
     import numba
 
@@ -111,7 +126,7 @@ def run_cpu(
 
     numba.set_num_threads(threads)
     decode_packets(*staged[0], midnight_ns=midnight, universe=universe)  # compile / warm
-    qb = QuoteBars(symbols, **SETTINGS) if bars else None
+    qb = QuoteBars(symbols, risk_mode=risk_mode, **SETTINGS) if bars else None
     t0 = time.perf_counter()
     for (slots, lens), (a, _) in zip(staged, groups):
         dec = decode_packets(slots, lens, midnight_ns=midnight, universe=universe)
@@ -132,6 +147,10 @@ def run_gpu(
     universe: int,
     symbols: list[str],
     bars: bool,
+    risk_mode: str = "dense",
+    *,
+    router: CompactPilot | None = None,
+    routing: dict | None = None,
 ) -> tuple[float, GpuQuoteBars | None]:
     import cupy as cp
 
@@ -141,19 +160,33 @@ def run_gpu(
 
     dev = [(cp.asarray(s), cp.asarray(n.astype(np.int32))) for s, n in staged]
     warm_decode_kernels()
-    warm_bars_kernels(SETTINGS)
+    settings = dict(SETTINGS, risk_mode=risk_mode)
+    warm_bars_kernels(settings)
     # The receive header, as the gather kernel leaves it for every group, and its entry total.
     headers = [inspect_packets(slots, lens) for slots, lens in dev]
     totals = [int(h[:, 4].sum()) for h in headers]
-    decode_packets(dev[0][0], header=headers[0], midnight_ns=midnight, universe=universe)
-    gb = GpuQuoteBars(symbols, **SETTINGS) if bars else None
+    decode_packets(
+        dev[0][0], header=headers[0], midnight_ns=midnight, universe=universe, router=router
+    )
+    gb = GpuQuoteBars(symbols, **settings) if bars else None
+    unknown = additions = 0
     expected = 1
     cp.cuda.Device().synchronize()
     t0 = time.perf_counter()
     for (slots, _), (a, _), header, total in zip(dev, groups, headers, totals):
         dec = decode_packets(
-            slots, header=header, midnight_ns=midnight, universe=universe, max_events=total
+            slots,
+            header=header,
+            midnight_ns=midnight,
+            universe=universe,
+            max_events=total,
+            router=router,
         )
+        if router is not None:
+            if dec.status.any() or dec.unknown or dec.total_events != total:
+                raise ValueError(f"v1 decode error in group at packet {a}, unknown={dec.unknown}")
+            unknown += dec.unknown
+            additions += dec.additions
         if gb is not None:
             n = int(header.shape[0])
             recv = np.arange(a, a + n, dtype=np.int64)
@@ -162,7 +195,12 @@ def run_gpu(
             )
             expected, _, _ = apply_sequence(gb, batch, expected)
     cp.cuda.Device().synchronize()
-    return time.perf_counter() - t0, gb
+    elapsed = time.perf_counter() - t0
+    if routing is not None:
+        routing.update(unknown=unknown, additions=additions)
+        if gb is not None and gb.active is not None:
+            routing["active_books"] = len(gb.active.current())
+    return elapsed, gb
 
 
 def run_encode_python(rows: np.ndarray, blocks: list[tuple[int, int]], midnight: int) -> float:
@@ -198,6 +236,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--packets", type=int, default=200_000)
     p.add_argument("--group-msgs", type=int, default=16384)
     p.add_argument("--threads", default="1,2,4,8,14")
+    p.add_argument("--risk-mode", choices=("dense", "sparse-topk"), default="dense")
     p.add_argument("--skip-gpu", action="store_true")
     p.add_argument("--out")
     return p
@@ -205,10 +244,45 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
+    if a.group_msgs < 1:
+        raise SystemExit("--group-msgs must be positive")
     manifest, tape = open_tape(a.tape)
     midnight, symbols = day_start_ns(manifest["date"]), manifest["symbols"]
     universe = len(symbols)
-    payloads = PcapFrames.read(a.pcap, a.packets).payloads()
+    frames = PcapFrames.read(a.pcap, a.packets)
+    router = None
+    profile = {}
+    if manifest.get("wire_version", 0):
+        if a.skip_gpu:
+            raise SystemExit("v1 decode_bench requires the GPU router")
+        from ..marketdata.routing import CompactPilot
+
+        directory = validate_manifest(
+            dict(
+                manifest,
+                generation=1,
+                sender_port=frames.dominant_src_port(),
+                wire_protocol=PROTOCOL,
+                market_timezone=TIMEZONE,
+            )
+        )
+        router = CompactPilot.from_directory(directory)
+        epoch = router.snapshot()
+        profile = dict(
+            wire_version=1,
+            risk_mode=a.risk_mode,
+            layout=router.layout,
+            initial_size=directory.initial_size,
+            universe=universe,
+            reload_sequence=directory.reload_sequence,
+            initial_bytes=epoch.before.nbytes,
+            final_bytes=epoch.after.nbytes,
+        )
+        print("GPU only, directory construction excluded", json.dumps(profile), flush=True)
+    payloads = frames.payloads()
+    del frames
+    if not payloads:
+        raise SystemExit("no SBE payloads in capture")
     groups = groups_of(payloads, a.group_msgs)
     msgs = sum(packet_count(p) for p in payloads)
     staged = host_slots(payloads, groups)
@@ -226,39 +300,59 @@ def main(argv: list[str] | None = None) -> int:
     print(f"{len(payloads):,} packets, {msgs:,} SBE entries, {len(groups)} groups", flush=True)
     for bars in (False, True):
         stage = "decode+bars" if bars else "decode"
-        secs, qb = run_python(payloads, groups, midnight, universe, symbols, bars)
-        record("python", 1, stage, secs, qb)
-        for t in (int(x) for x in a.threads.split(",")):
-            secs, qb = run_cpu(staged, groups, midnight, universe, symbols, t, bars)
-            record("cpu", t, stage, secs, qb)
+        if router is None:
+            secs, qb = run_python(payloads, groups, midnight, universe, symbols, bars, a.risk_mode)
+            record("python", 1, stage, secs, qb)
+            for t in (int(x) for x in a.threads.split(",")):
+                secs, qb = run_cpu(
+                    staged, groups, midnight, universe, symbols, t, bars, a.risk_mode
+                )
+                record("cpu", t, stage, secs, qb)
         if not a.skip_gpu:
-            secs, gb = run_gpu(staged, groups, midnight, universe, symbols, bars)
+            routing = {} if router is not None else None
+            secs, gb = run_gpu(
+                staged,
+                groups,
+                midnight,
+                universe,
+                symbols,
+                bars,
+                a.risk_mode,
+                router=router,
+                routing=routing,
+            )
             record("gpu", "-", stage, secs, gb)
-    # Encode: the tape's first `msgs` observations in blocks of the same size as the groups.
-    source = np.asarray(tape[: min(msgs, len(tape))])
-    blocks = [(i, min(i + a.group_msgs, len(source))) for i in range(0, len(source), a.group_msgs)]
-    packets = sum(-(-(b - a_) // MAX_PACKET_EVENTS) for a_, b in blocks)
-    record(
-        "python",
-        1,
-        "encode",
-        run_encode_python(source, blocks, midnight),
-        None,
-        len(source),
-        packets,
-    )
-    if not a.skip_gpu:
+            if routing is not None:
+                rows[-1].update(routing)
+                print(json.dumps(routing), flush=True)
+    if router is None:
+        # Encode: the tape's first `msgs` observations in blocks of the same size as the groups.
+        source = np.asarray(tape[: min(msgs, len(tape))])
+        blocks = [
+            (i, min(i + a.group_msgs, len(source))) for i in range(0, len(source), a.group_msgs)
+        ]
+        packets = sum(-(-(b - a_) // MAX_PACKET_EVENTS) for a_, b in blocks)
         record(
-            "gpu",
-            "-",
+            "python",
+            1,
             "encode",
-            run_encode_gpu(source, blocks, midnight),
+            run_encode_python(source, blocks, midnight),
             None,
             len(source),
             packets,
         )
+        if not a.skip_gpu:
+            record(
+                "gpu",
+                "-",
+                "encode",
+                run_encode_gpu(source, blocks, midnight),
+                None,
+                len(source),
+                packets,
+            )
     report = dict(packets=len(payloads), messages=msgs, groups=len(groups), cpu=platform.processor()
-                  or platform.machine(), rows=rows)  # fmt: skip
+                  or platform.machine(), rows=rows, **profile)  # fmt: skip
     if a.out:
         with open(a.out, "w") as f:
             json.dump(report, f, indent=2)

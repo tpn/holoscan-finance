@@ -1,9 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# Pure-Python Holoscan module. CMake is only glue for holoscan-cli: `holoscan build|run|test`
+# By default this is a pure Python module. CMake provides glue for holoscan-cli: `holoscan build|run|test`
 # always configure and build this project, and `holoscan run` puts <build>/python/lib on
-# PYTHONPATH. Nothing is compiled; the native DAQIRI drain is built at run time, and only in
+# PYTHONPATH. Only the optional SBE router needs a compiler here. The DAQIRI drain is built in
 # DAQIRI images, because it must match the installed DAQIRI and pybind11 ABI.
 cmake_minimum_required(VERSION 3.24)
 
@@ -40,4 +40,26 @@ file(WRITE "${_dist}/entry_points.txt" "[holoscan.modules]\nfinance = holoscan_f
 if(FINANCE_BUILD_TESTING)
     enable_testing()
     add_subdirectory(tests)
+endif()
+
+option(FINANCE_BUILD_ROUTER "Build the optional CompactPilot SBE v1 decoder" OFF)
+if(FINANCE_BUILD_ROUTER)
+    enable_language(CXX CUDA)
+    find_package(CUDAToolkit REQUIRED)
+    find_package(PerfectHash CONFIG REQUIRED)
+    find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
+    # Compile the same warp decoder and XML-derived offsets used by CuPy.
+    set(md "${PROJECT_SOURCE_DIR}/python/holoscan_finance/marketdata")
+    add_custom_command(OUTPUT sbe.cuh
+        COMMAND "${Python3_EXECUTABLE}" -B -c
+            "from holoscan_finance.marketdata.gpu_sbe import _SOURCE; from pathlib import Path; Path(r'${CMAKE_CURRENT_BINARY_DIR}/sbe.cuh').write_text(_SOURCE)"
+        DEPENDS "${md}/gpu_sbe.py" "${md}/sbe_codec.py" "${md}/sbe_schema.xml" "${md}/sbe_schema_v0.xml"
+        WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}/python" VERBATIM)
+    add_library(hf_router SHARED "${md}/router.cu" sbe.cuh)
+    target_include_directories(hf_router PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
+    target_link_libraries(hf_router PRIVATE PerfectHash::PerfectHashCuda CUDA::cudart)
+    set_target_properties(hf_router PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED YES
+                          INSTALL_RPATH "$ORIGIN")
+    target_compile_options(hf_router PRIVATE --fmad=false)
+    install(TARGETS hf_router LIBRARY DESTINATION lib)
 endif()

@@ -7,8 +7,8 @@ Specification (public): FIX Simple Binary Encoding 1.0, https://www.fixtrading.o
 A datagram is exactly one ``MarketDataIncrementalRefresh`` message, little-endian: the 8-octet
 message header (``blockLength``, ``templateId``, ``schemaId``, ``version``), the root block
 (``SeqNum``, the sequence number of the first entry, padded to 12 octets) and the
-``NoMDEntries`` repeating group (``blockLength``, ``numInGroup``, then fixed 48-octet entries,
-one per observation). Every entry starts on an 8-octet boundary. As SBE requires, decoders take
+``NoMDEntries`` repeating group (``blockLength``, ``numInGroup``, then 48-octet entries by default,
+or 56 with the sparse key). Every entry starts on an 8-octet boundary. As SBE requires, decoders take
 the root and entry lengths from the wire, so a later schema version that appends fields still
 decodes; the replay receivers additionally require the lengths to keep the entries 8-octet
 aligned (the GPU reads each field with one aligned load) and reject the message otherwise.
@@ -32,7 +32,9 @@ from pathlib import Path
 
 import numpy as np
 
-SCHEMA_PATH = Path(__file__).with_name("sbe_schema.xml")
+# Keep the default XML byte-identical for clients that generate their own v0 codecs.
+SCHEMA_PATH = Path(__file__).with_name("sbe_schema_v0.xml")
+SCHEMA_V1_PATH = Path(__file__).with_name("sbe_schema.xml")
 _NS = "{http://fixprotocol.io/2016/sbe}"
 # SBE primitive -> (NumPy code, octets, default null value).
 _PRIMITIVES = {
@@ -244,29 +246,37 @@ def load_schema(path: str | Path = SCHEMA_PATH) -> Schema:
 
 
 SCHEMA = load_schema()
+SCHEMA_V1 = load_schema(SCHEMA_V1_PATH)
+_V1_ENTRIES = SCHEMA_V1.entries
+_KEY = _V1_ENTRIES["InstrumentKey"]
 ORDER = SCHEMA.byte_order
 SCHEMA_ID, VERSION, TEMPLATE_ID = SCHEMA.schema_id, SCHEMA.version, SCHEMA.template_id
 HEADER = struct.Struct(ORDER + "HHHH")  # blockLength, templateId, schemaId, version
 GROUP_SIZE = struct.Struct(ORDER + "HH")  # blockLength, numInGroup
 ROOT_BLOCK_LENGTH = SCHEMA.root.size  # 12
 ENTRY_BLOCK_LENGTH = SCHEMA.entries.size  # 48
+ENTRY_BLOCK_LENGTH_V1 = _V1_ENTRIES.size  # 56
 PACKET_HEADER = HEADER.size + ROOT_BLOCK_LENGTH + GROUP_SIZE.size  # 24: header, root, dimensions
 HEADER_DTYPE = SCHEMA.header.dtype(ORDER)
 ROOT_DTYPE = SCHEMA.root.dtype(ORDER)
 ENTRY_DTYPE = SCHEMA.entries.dtype(ORDER)
+ENTRY_DTYPE_V1 = _V1_ENTRIES.dtype(ORDER)
 _SEQ = SCHEMA.root["SeqNum"]
 assert HEADER.size == SCHEMA.header.size and GROUP_SIZE.size == SCHEMA.group_size.size
 assert (_SEQ.offset, _SEQ.size) == (0, 8) and ENTRY_DTYPE.itemsize == ENTRY_BLOCK_LENGTH
 assert PACKET_HEADER % 8 == 0 and ENTRY_BLOCK_LENGTH % 8 == 0
 MAX_PAYLOAD = 1472  # unfragmented IPv4 UDP payload at a 1500-byte MTU
 MAX_ENTRIES = (MAX_PAYLOAD - PACKET_HEADER) // ENTRY_BLOCK_LENGTH  # 30
+MAX_ENTRIES_V1 = (MAX_PAYLOAD - PACKET_HEADER) // ENTRY_BLOCK_LENGTH_V1  # 25
 MAX_SEQUENCE = (1 << 63) - 1  # receive headers and accounting hold sequences as int64
 DAY_NS = 86_400 * 10**9
 PRICE_SCALE = 10**-SCHEMA.price_exponent  # 10000
 PRICE_NULL = SCHEMA.entries["BidPx"].null  # int64 min
 QTY_NULL = SCHEMA.entries["BidSize"].null  # uint32 max
 STATUS_NULL = SCHEMA.entries["SecurityTradingStatus"].null  # 255
-MAX_SECURITY_ID = (1 << (8 * SCHEMA.entries["SecurityID"].size)) - 1
+SECURITY_ID_NULL = (1 << (8 * SCHEMA.entries["SecurityID"].size)) - 1
+MAX_SECURITY_ID = SECURITY_ID_NULL - 1
+INSTRUMENT_KEY_NULL = _KEY.null
 QUOTE, TRADE, TRADING_STATUS = (
     SCHEMA.constants[f"EntryType.{k}"] for k in ("Quote", "Trade", "TradingStatus")
 )
@@ -296,6 +306,9 @@ def c_defines() -> str:
         f"#define SBE_GROUP_SIZE {GROUP_SIZE.size}",
         f"#define SBE_ROOT_BLOCK {ROOT_BLOCK_LENGTH}",
         f"#define SBE_ENTRY_BLOCK {ENTRY_BLOCK_LENGTH}",
+        f"#define SBE_ENTRY_BLOCK_V1 {ENTRY_BLOCK_LENGTH_V1}",
+        f"#define SBE_SECURITY_ID_NULL {SECURITY_ID_NULL}u",
+        f"#define SBE_INSTRUMENT_KEY_NULL {INSTRUMENT_KEY_NULL}ULL",
         f"#define SBE_R_SEQNUM {_SEQ.offset}",
         f"#define SBE_PRICE_SCALE {PRICE_SCALE}.0",
         f"#define SBE_PRICE_NULL ({PRICE_NULL + 1}LL - 1LL)",
@@ -304,7 +317,7 @@ def c_defines() -> str:
         f"#define SBE_MAX_SEQUENCE {MAX_SEQUENCE}ULL",
         f"#define SBE_DAY_NS {DAY_NS}ULL",
     ]
-    lines += [f"#define SBE_E_{f.name.upper()} {f.offset}" for f in SCHEMA.entries.fields]
+    lines += [f"#define SBE_E_{f.name.upper()} {f.offset}" for f in _V1_ENTRIES.fields]
     lines += [
         f"#define SBE_{name.replace('.', '_').upper()} {value}u"
         for name, value in SCHEMA.constants.items()
@@ -343,28 +356,42 @@ def qty_from_wire(value: int) -> float:
     return math.nan if value == QTY_NULL else float(value)
 
 
-def pack_packet(entries: np.ndarray | bytes, sequence: int) -> bytes:
+def _check_sparse(entries: np.ndarray) -> None:
+    if (entries["SecurityID"] != SECURITY_ID_NULL).any() or (
+        entries["InstrumentKey"] == INSTRUMENT_KEY_NULL
+    ).any():
+        raise ValueError("sparse SBE requires null SecurityID and a non-null InstrumentKey")
+
+
+def pack_packet(entries: np.ndarray | bytes, sequence: int, *, wire_version: int = 0) -> bytes:
     """One datagram of ``entries`` (an ``ENTRY_DTYPE`` array or its bytes) with ``sequence``
     the first entry's. A message with entries needs ``sequence`` >= 1; an empty one (a
     heartbeat) carries the next sequence."""
+    if wire_version not in (0, 1):
+        raise ValueError("unsupported SBE wire version")
+    stride = ENTRY_BLOCK_LENGTH_V1 if wire_version else ENTRY_BLOCK_LENGTH
     if isinstance(entries, (bytes, bytearray, memoryview)):
         data = bytes(entries)
     else:
         data = np.ascontiguousarray(entries).view(np.uint8).tobytes() if len(entries) else b""
-    if len(data) % ENTRY_BLOCK_LENGTH:
+    if len(data) % stride:
         raise ValueError("SBE entries must be whole blocks")
-    count = len(data) // ENTRY_BLOCK_LENGTH
+    count = len(data) // stride
     if count > 0xFFFF:
         raise ValueError("too many SBE entries")
     if not (1 if count else 0) <= sequence <= MAX_SEQUENCE - count:
         raise ValueError(_SEQUENCE_ERROR)
     if PACKET_HEADER + len(data) > MAX_PAYLOAD:
         raise ValueError("SBE replay packet exceeds the unfragmented IPv4 UDP budget")
+    if wire_version:
+        _check_sparse(np.frombuffer(data, ENTRY_DTYPE_V1))
+    elif (np.frombuffer(data, ENTRY_DTYPE)["SecurityID"] == SECURITY_ID_NULL).any():
+        raise ValueError("null SecurityID in dense SBE packet")
     return (
-        HEADER.pack(ROOT_BLOCK_LENGTH, TEMPLATE_ID, SCHEMA_ID, VERSION)
+        HEADER.pack(ROOT_BLOCK_LENGTH, TEMPLATE_ID, SCHEMA_ID, wire_version)
         + int(sequence).to_bytes(8, "little" if ORDER == "<" else "big")
         + bytes(ROOT_BLOCK_LENGTH - 8)
-        + GROUP_SIZE.pack(ENTRY_BLOCK_LENGTH, count)
+        + GROUP_SIZE.pack(stride, count)
         + data
     )
 
@@ -428,13 +455,27 @@ def inspect_packet(data: bytes) -> tuple[int, int]:
     return sequence, count
 
 
-def parse_packet(data: bytes) -> tuple[int, np.ndarray]:
+def parse_packet(data: bytes, *, wire_version: int = 0) -> tuple[int, np.ndarray]:
     """``(sequence, entries)``: the framing check, then the exact length (no trailing
-    octets) and the entries as an ``ENTRY_DTYPE`` view (the wire's entry length)."""
+    octets) and a view at the wire's entry stride. The v0 reader skips appended fields.
+    An explicitly negotiated sparse session requires at least the v1 fields."""
     error, sequence, count, at, entry_length = _frame(data)
     if error is not None:
         raise ValueError(error)
     if len(data) != at + count * entry_length:
         raise ValueError("trailing SBE octets")
-    entries = np.frombuffer(data, entry_dtype(entry_length), count, at)
+    if wire_version == 1:
+        if HEADER.unpack_from(data)[3] < 1 or entry_length < ENTRY_BLOCK_LENGTH_V1:
+            raise ValueError("sparse SBE requires a v1 or later entry")
+        dtype = (
+            ENTRY_DTYPE_V1
+            if entry_length == ENTRY_BLOCK_LENGTH_V1
+            else _V1_ENTRIES.dtype(ORDER, entry_length)
+        )
+        entries = np.frombuffer(data, dtype, count, at)
+        _check_sparse(entries)
+    elif wire_version == 0:
+        entries = np.frombuffer(data, entry_dtype(entry_length), count, at)
+    else:
+        raise ValueError("unsupported SBE wire version")
     return sequence, entries

@@ -40,15 +40,16 @@ if TYPE_CHECKING:
 # Packets HostReference decodes at once (as gpu_validate --chunk). Decoding holds about 4 KB
 # per packet (events and worker results): about 12 GB for a full day in one piece.
 _CHUNK_PACKETS = 250_000
-_CTX: dict = {}  # per worker process: midnight_ns, universe
+_CTX: dict = {}  # per forked worker process
 
 
-def _init(midnight_ns: int, universe: int) -> None:
-    _CTX.update(midnight_ns=midnight_ns, universe=universe)
+def _init(midnight_ns: int, universe: int, directory: FeedDirectory | None) -> None:
+    _CTX.update(midnight_ns=midnight_ns, universe=universe, directory=directory)
 
 
-def _host_decode(chunk: list[bytes]) -> tuple:
-    midnight_ns, universe = _CTX["midnight_ns"], _CTX["universe"]
+def _host_decode(chunk: list[bytes], context: dict | None = None) -> tuple:
+    if context is None:
+        context = _CTX
     n = len(chunk)
     status = np.zeros(n, np.int32)
     nev = np.zeros(n, np.int32)
@@ -63,9 +64,7 @@ def _host_decode(chunk: list[bytes]) -> tuple:
             continue
         seq[i], wire[i] = s, c
         try:
-            batches, count = decode_packet(
-                data, 0, generation=1, midnight_ns=midnight_ns, universe=universe
-            )
+            batches, count = decode_packet(data, 0, generation=1, **context)
         except (ValueError, struct.error):
             status[i] = 2
             continue
@@ -76,20 +75,30 @@ def _host_decode(chunk: list[bytes]) -> tuple:
     return status, nev, wire, seq, events
 
 
-def host_decode(payloads: list[bytes], midnight_ns: int, universe: int, workers: int = 6) -> tuple:
+def host_decode(
+    payloads: list[bytes],
+    midnight_ns: int,
+    universe: int,
+    workers: int = 6,
+    *,
+    directory: FeedDirectory | None = None,
+) -> tuple:
     """``(status, events_per_packet, wire_count, sequence, events)`` of every payload; status
     is 0 decoded, 1 rejected by ``inspect_packet``, 2 rejected by ``decode_packet``.
 
     ``workers`` > 1 decodes in a fork pool (about 0.3M messages/s per worker); 1 decodes in
     this process."""
     if workers <= 1 or not payloads:
-        _init(midnight_ns, universe)
-        return _host_decode(payloads)
+        return _host_decode(
+            payloads, dict(midnight_ns=midnight_ns, universe=universe, directory=directory)
+        )
+    if directory is not None and directory.wire_version:
+        _ = directory.book_ids  # Construct once before forking the workers.
     parts = max(1, workers * 4)
     size = (len(payloads) + parts - 1) // parts
     chunks = [payloads[i : i + size] for i in range(0, len(payloads), size)]
     with mp.get_context("fork").Pool(
-        workers, initializer=_init, initargs=(midnight_ns, universe)
+        workers, initializer=_init, initargs=(midnight_ns, universe, directory)
     ) as pool:
         results = pool.map(_host_decode, chunks)
     return tuple(np.concatenate([r[k] for r in results]) for k in range(5))
@@ -175,7 +184,9 @@ class HostReference:
         bucket = None
         for base in range(0, len(payloads), _CHUNK_PACKETS):
             part = payloads[base : base + _CHUNK_PACKETS]
-            status, nev, wire, seq, events = host_decode(part, d.midnight_ns, d.universe, workers)
+            status, nev, wire, seq, events = host_decode(
+                part, d.midnight_ns, d.universe, workers, directory=d
+            )
             framed = status != 1
             counts["packets"] += int(framed.sum())
             counts["received_messages"] += int(wire[framed].sum())

@@ -22,10 +22,11 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from functools import cache
 
 import numpy as np
 
-from .bars import QuoteBars
+from .bars import ActiveBooks, QuoteBars
 from .records import CONDITION, HALTED, QUOTE, TRADE
 
 
@@ -72,7 +73,11 @@ extern "C" __global__ void bars_scatter(
     const double* __restrict__ bid_size, const double* __restrict__ ask_size,
     const double* __restrict__ price, const double* __restrict__ volume, const double msb,
     int* __restrict__ last_q, int* __restrict__ last_t, double* __restrict__ vol_total,
-    unsigned long long* __restrict__ counts)  // quotes, trades, invalid_quotes
+    unsigned long long* __restrict__ counts  // quotes, trades, invalid_quotes
+#ifdef SPARSE
+    , u32* state, u32* active, u32* active_count, u32* touched, u32* touched_count
+#endif
+    )
 {
     __shared__ unsigned int s_q, s_t, s_inv;
     if (threadIdx.x == 0) { s_q = 0; s_t = 0; s_inv = 0; }
@@ -81,6 +86,15 @@ extern "C" __global__ void bars_scatter(
     if (i < right) {
         const u8 k = kind[i], f = flags[i];
         const u32 s = sym[i];
+#ifdef SPARSE
+        // Bit 0 = seen this session, bit 1 = touched this segment. Only
+        // the first lane to set bit 1 writes either index for this book.
+        const u32 prior = atomicOr(&state[s], 2u);
+        if (!(prior & 2u)) {
+            touched[atomicAdd(touched_count, 1u)] = s;
+            if (!(prior & 1u)) active[atomicAdd(active_count, 1u)] = s;
+        }
+#endif
         if (k == 1 || (k == 3 && (f & 1))) atomicMax(&last_q[s], i);
         if (k == 1) {
             atomicAdd(&s_q, 1u);
@@ -110,10 +124,21 @@ extern "C" __global__ void bars_apply(
     const u8* __restrict__ kind, const u8* __restrict__ flags, const double* __restrict__ bid,
     const double* __restrict__ ask, const double* __restrict__ bid_size,
     const double* __restrict__ ask_size, const double* __restrict__ price, const double msb,
-    double* __restrict__ mid_state, i64* __restrict__ quote_time, double* __restrict__ trade_state)
+    double* __restrict__ mid_state, i64* __restrict__ quote_time, double* __restrict__ trade_state
+#ifdef SPARSE
+    , u32* state, const u32* touched, const u32* touched_count
+#endif
+    )
 {
+#ifdef SPARSE
+    const u32 i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= *touched_count) return;
+    const u32 s = touched[i];
+    state[s] = 1u;
+#else
     const int s = blockIdx.x * blockDim.x + threadIdx.x;
     if (s >= n) return;
+#endif
     const int p = last_q[s];
     if (p >= 0) {
         double mid;
@@ -130,26 +155,54 @@ extern "C" __global__ void bars_apply(
 extern "C" __global__ void bars_close(
     const int n, const i64 boundary, const i64 stale_ns, const double* __restrict__ mid,
     const i64* __restrict__ quote_time, double* __restrict__ previous,
-    double* __restrict__ marks_out, double* __restrict__ returns_out)
+    double* __restrict__ marks_out, double* __restrict__ returns_out
+#ifdef SPARSE
+    , const u32* active
+#endif
+    )
 {
-    const int s = blockIdx.x * blockDim.x + threadIdx.x;
-    if (s >= n) return;
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+#ifdef SPARSE
+    const u32 s = active[i];
+#else
+    const int s = i;
+#endif
     const i64 qt = quote_time[s];
     const double m = (qt > 0 && boundary - qt <= stale_ns) ? mid[s] : __longlong_as_double(0x7FF8000000000000LL);
-    returns_out[s] = log(m / previous[s]);
-    marks_out[s] = m;
+    returns_out[i] = log(m / previous[s]);
+    marks_out[i] = m;
     previous[s] = m;
 }
 """
 
-_bars_module = None
+
+@cache
+def _bars_kernels(cp, sparse=False):
+    options = ("-std=c++17", "--fmad=false")
+    if sparse:
+        options += ("-DSPARSE",)
+    module = cp.RawModule(code=_BARS_SOURCE, options=options)
+    return tuple(module.get_function(name) for name in ("bars_scatter", "bars_apply", "bars_close"))
 
 
-def _bars_kernels(cp):
-    global _bars_module
-    if _bars_module is None:
-        _bars_module = cp.RawModule(code=_BARS_SOURCE, options=("-std=c++17", "--fmad=false"))
-    return _bars_module
+@cache
+def _classify(cp):
+    """Compute buckets and detect rows requiring filtering in one pass.
+
+    UINT32_MAX is a v1 unknown. Remove it before interpreting timestamps
+    and before using BookIds as indices in the scatter kernel.
+    """
+    return cp.ElementwiseKernel(
+        "raw int64 ts, uint32 book, int64 period, uint32 universe",
+        "int64 bucket, bool filter_row",
+        """
+        const long long t = ts[i];
+        bucket = t / period - (t % period < 0);
+        filter_row = book >= universe || (i > 0 && t < ts[i-1]);
+        """,
+        "classify_bar_events",
+    )
 
 
 def _scatter(cp, op, target, indices, values):
@@ -180,6 +233,14 @@ class GpuQuoteBars:
         self.min_bars = settings.get("min_bars", 20)
         self.max_spread_bps = settings.get("max_spread_bps", 100)
         n = len(self.symbols)
+        mode = settings.get("risk_mode", "dense")
+        if mode not in ("dense", "sparse-topk"):
+            raise ValueError("risk_mode must be dense or sparse-topk")
+        sparse = mode == "sparse-topk"
+        self.active = ActiveBooks(cp, n, self.window_bars) if sparse else None
+        if sparse:
+            self._touched = cp.empty(n, cp.uint32)
+            self._touched_count = cp.zeros(1, cp.uint32)
         self.d_mid = cp.full(n, cp.nan)
         self.d_quote_time = cp.zeros(n, cp.int64)
         self.d_trade = cp.full(n, cp.nan)
@@ -217,8 +278,13 @@ class GpuQuoteBars:
 
     def reset_marks(self):
         """Unknown missing updates (sequence gap): require refreshed marks."""
-        self.d_mid.fill(self.cp.nan)
-        self.d_previous.fill(self.cp.nan)
+        if self.active:
+            ids = self.active.current()
+            self.d_mid[ids] = self.cp.nan
+            self.d_previous[ids] = self.cp.nan
+        else:
+            self.d_mid.fill(self.cp.nan)
+            self.d_previous.fill(self.cp.nan)
 
     def _close(self):
         cp = self.cp
@@ -259,11 +325,18 @@ class GpuQuoteBars:
             self.times.append(boundary)
         self._pending.clear()
 
-    def _close_fused(self):
+    def _close_fused(self, close):
         cp = self.cp
-        n = len(self.symbols)
-        marks, returns = cp.empty(n, cp.float64), cp.empty(n, cp.float64)
-        _bars_kernels(cp).get_function("bars_close")(
+        if self.active:
+            ids = self.active.close(self.rows, self.marks)
+            n = len(ids)
+            marks, returns = self.marks[-1], self.rows[-1]
+            self.times.append(self.boundary)
+        else:
+            n = len(self.symbols)
+            marks, returns = cp.empty(n, cp.float64), cp.empty(n, cp.float64)
+            self._pending.append((marks, returns, self.boundary))
+        close(
             ((n + 255) // 256,),
             (256,),
             (
@@ -275,9 +348,9 @@ class GpuQuoteBars:
                 self.d_previous,
                 marks,
                 returns,
+                *((ids,) if self.active else ()),
             ),
         )
-        self._pending.append((marks, returns, self.boundary))
         self.completed_bars += 1
 
     def _observe_fused(self, batch):
@@ -285,14 +358,13 @@ class GpuQuoteBars:
         c = batch.columns
         m = batch.n_events
         ts = c["timestamp_ns"]
-        buckets = ts // self.bar_ns
+        buckets, filtered = _classify(cp)(ts, c["symbol_id"], self.bar_ns, len(self.symbols))
         starts = cp.concatenate(
             [cp.zeros(1, cp.int64), cp.flatnonzero(buckets[1:] != buckets[:-1]) + 1]
         )
         k = int(starts.shape[0])
-        disorder = (ts[1:] < ts[:-1]).any() if m > 1 else cp.zeros((), bool)
         host = cp.asnumpy(
-            cp.concatenate([ts[starts], starts, ts[-1:], disorder.astype(cp.int64)[None]])
+            cp.concatenate([ts[starts], starts, ts[-1:], filtered.any().astype(cp.int64)[None]])
         )
         seg_ts, seg_start, last_ts, unordered = (
             host[:k],
@@ -302,16 +374,54 @@ class GpuQuoteBars:
         )
         if unordered or int(seg_ts[0]) < self.last_event_ns:
             return False  # late or unordered observations: exact general path
+        self._apply_segments(batch, c, seg_ts, seg_start, np.r_[seg_start, m], last_ts)
+        return True
+
+    def _apply_segments(self, batch, c, seg_ts, seg_orig, splits, last_ts):
+        cp = self.cp
+        ts = c["timestamp_ns"]
         if self.boundary is None:
             self.boundary = (int(seg_ts[0]) // self.bar_ns + 1) * self.bar_ns
             self.first_boundary = self.boundary
-        kern = _bars_kernels(cp)
-        scatter, apply = kern.get_function("bars_scatter"), kern.get_function("bars_apply")
+        active = self.active
+        scatter, apply, close = _bars_kernels(cp, bool(active))
+        # Map all segment starts to receive timestamps with a single search.
+        if batch.n_packets > 1:
+            packets = batch.packet_offsets.searchsorted(seg_orig, side="right") - 1
+            recv = batch.packet_recv_ns[packets]
         n = len(self.symbols)
         msb = np.float64(self.max_spread_bps)
-        splits = np.r_[seg_start, m]
+        extra_scatter = extra_apply = ()
+        if active:
+            touched = (self._touched, self._touched_count)
+            extra_scatter = (active.flags, active.ids, active.count, *touched)
+            extra_apply = (active.flags, *touched)
         cols = (c["kind"], c["flags"], c["bid"], c["ask"], c["bid_size"], c["ask_size"])
-        for s in range(k):
+        scatter_args = (
+            c["symbol_id"],
+            *cols,
+            c["price"],
+            c["volume"],
+            msb,
+            self._last_q,
+            self._last_t,
+            self.d_volume,
+            self.d_counts[1:],
+            *extra_scatter,
+        )
+        apply_args = (
+            self._last_q,
+            self._last_t,
+            ts,
+            *cols,
+            c["price"],
+            msb,
+            self.d_mid,
+            self.d_quote_time,
+            self.d_trade,
+            *extra_apply,
+        )
+        for s in range(len(seg_ts)):
             left, right = int(splits[s]), int(splits[s + 1])
             ts0 = int(seg_ts[s])
             if ts0 - self.boundary > (self.window_bars + 1) * self.bar_ns:
@@ -319,51 +429,26 @@ class GpuQuoteBars:
                 self.rows.clear()
                 self.times.clear()
                 self.marks.clear()
-                self.d_previous.fill(cp.nan)
+                if active:
+                    self.d_previous[active.current()] = cp.nan
+                else:
+                    self.d_previous.fill(cp.nan)
                 self.boundary = (ts0 // self.bar_ns - self.window_bars) * self.bar_ns
             while ts0 >= self.boundary:
-                self._close_fused()
-                self.bar_recv_ns = batch.recv_wall_ns
-                if batch.n_packets > 1:
-                    packet = np.searchsorted(batch.packet_offsets, left, side="right") - 1
-                    self.bar_recv_ns = int(batch.packet_recv_ns[packet])
+                self._close_fused(close)
+                self.bar_recv_ns = int(recv[s]) if batch.n_packets > 1 else batch.recv_wall_ns
                 self.boundary += self.bar_ns
+            if active:
+                self._touched_count.fill(0)
+                n = min(len(self.symbols), right - left)
             scatter(
                 ((right - left + 255) // 256,),
                 (256,),
-                (
-                    np.int32(left),
-                    np.int32(right),
-                    c["symbol_id"],
-                    *cols,
-                    c["price"],
-                    c["volume"],
-                    msb,
-                    self._last_q,
-                    self._last_t,
-                    self.d_volume,
-                    self.d_counts[1:],
-                ),
+                (np.int32(left), np.int32(right), *scatter_args),
             )
-            apply(
-                ((n + 255) // 256,),
-                (256,),
-                (
-                    np.int32(n),
-                    self._last_q,
-                    self._last_t,
-                    ts,
-                    *cols,
-                    c["price"],
-                    msb,
-                    self.d_mid,
-                    self.d_quote_time,
-                    self.d_trade,
-                ),
-            )
-        self.d_counts[0] += m
+            apply(((n + 255) // 256,), (256,), (np.int32(n), *apply_args))
+        self.d_counts[0] += len(ts)
         self.last_event_ns = last_ts
-        return True
 
     def _observe_general(self, batch):
         cp = self.cp
@@ -375,7 +460,7 @@ class GpuQuoteBars:
         good = (ts_all >= self.last_event_ns) & (c["symbol_id"] < len(self.symbols))
         gidx = cp.flatnonzero(good)
         m = int(gidx.shape[0])
-        self.d_counts[4] += total - m
+        self.d_counts[4] += (~good & (c["symbol_id"] != 0xFFFFFFFF)).sum(dtype=cp.uint64)
         if not m:
             return
         if m != total:
@@ -392,6 +477,9 @@ class GpuQuoteBars:
         host = cp.asnumpy(cp.concatenate([ts[starts], gidx[starts], ts[-1:]]))
         seg_ts, seg_orig, last_ts = host[:k], host[k : 2 * k], int(host[-1])
         splits = np.r_[cp.asnumpy(starts), m]
+        if self.active:
+            self._apply_segments(batch, c, seg_ts, seg_orig, splits, last_ts)
+            return
         if self.boundary is None:
             self.boundary = (int(seg_ts[0]) // self.bar_ns + 1) * self.bar_ns
             self.first_boundary = self.boundary

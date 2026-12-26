@@ -17,6 +17,62 @@ import numpy as np
 from .records import CONDITION, HALTED, QUOTE, TRADE
 
 
+class ActiveBooks:
+    """An append-only BookId index for the current feed generation.
+
+    Segment updates append each observed book once (on device in bars_scatter).
+    The IDs at the last close identify the columns of every retained bar. Grow
+    storage geometrically so adding a strike rarely copies a full window. The
+    unused tails hold NaNs, so widening a view to include a new book preserves
+    missing history and never mutates an already emitted window.
+    """
+
+    def __init__(self, xp, universe, window_bars):
+        self.xp = xp
+        self.ids = xp.empty(universe, xp.uint32)
+        self.flags = xp.zeros(universe, xp.uint32)
+        self.count = xp.zeros(1, xp.uint32)
+        self.capacity = 0
+        self.buffers = deque(maxlen=window_bars)
+        self.closed = self.ids[:0]
+
+    def append_host(self, books):
+        ids = np.unique(books)
+        new = ids[self.flags[ids] == 0]
+        start = int(self.count[0])
+        self.ids[start : start + len(new)] = new
+        self.flags[new] = 1
+        self.count[0] = start + len(new)
+
+    def current(self):
+        return self.ids[: int(self.count[0])]
+
+    def close(self, rows, marks):
+        ids = self.current()
+        n = len(ids)
+        if not rows:  # first close or long gap
+            self.buffers.clear()
+        if n > self.capacity:
+            self.capacity = min(len(self.ids), 1 << (n - 1).bit_length())
+            for i, old in enumerate(self.buffers):
+                new = self.xp.full((2, self.capacity), self.xp.nan)
+                new[:, : old.shape[1]] = old
+                self.buffers[i] = new
+        if n != len(self.closed):
+            self.closed = ids
+            if self.xp is np:
+                ids.flags.writeable = False
+            for i, buf in enumerate(self.buffers):
+                rows[i], marks[i] = buf[0, :n], buf[1, :n]
+        buf = self.xp.empty((2, self.capacity), self.xp.float64)
+        if n < self.capacity:
+            buf[:, n:] = self.xp.nan
+        self.buffers.append(buf)
+        rows.append(buf[0, :n])
+        marks.append(buf[1, :n])
+        return self.closed
+
+
 class QuoteBars:
     def __init__(
         self,
@@ -27,7 +83,10 @@ class QuoteBars:
         stale_seconds=30,
         max_spread_bps=100,
         min_bars=20,
+        risk_mode="dense",
     ):
+        if risk_mode not in ("dense", "sparse-topk"):
+            raise ValueError("risk_mode must be dense or sparse-topk")
         if (
             bar_seconds < 1
             or window_seconds % bar_seconds
@@ -45,6 +104,7 @@ class QuoteBars:
         self.min_bars = min_bars
         self.max_spread_bps = max_spread_bps
         n = len(symbols)
+        self.active = ActiveBooks(np, n, self.window_bars) if risk_mode == "sparse-topk" else None
         self.mid = np.full(n, np.nan)
         self.quote_time = np.zeros(n, dtype=np.int64)
         self.trade = np.full(n, np.nan)
@@ -61,14 +121,20 @@ class QuoteBars:
         self.bar_recv_ns = 0
 
     def _close(self):
-        fresh = (self.quote_time > 0) & (self.boundary - self.quote_time <= self.stale_ns)
-        marks = np.where(fresh, self.mid, np.nan)
+        ids = self.active.close(self.rows, self.marks) if self.active else slice(None)
+        qt = self.quote_time[ids]
+        fresh = (qt > 0) & (self.boundary - qt <= self.stale_ns)
+        marks = np.where(fresh, self.mid[ids], np.nan)
         with np.errstate(invalid="ignore", divide="ignore"):
-            returns = np.log(marks / self.previous)
-        self.rows.append(returns)
-        self.marks.append(marks.copy())
+            returns = np.log(marks / self.previous[ids])
+        if self.active:
+            self.rows[-1][:], self.marks[-1][:] = returns, marks
+            self.previous[ids] = marks
+        else:
+            self.rows.append(returns)
+            self.marks.append(marks.copy())
+            self.previous = marks.copy()
         self.times.append(self.boundary)
-        self.previous = marks.copy()
         self.completed_bars += 1
 
     def observe(self, batch):
@@ -77,7 +143,8 @@ class QuoteBars:
             return
         # Replay is sorted. A reordered UDP packet cannot rewrite completed bars.
         good = (a["timestamp_ns"] >= self.last_event_ns) & (a["symbol_id"] < len(self.symbols))
-        self.late_events += int((~good).sum())
+        # UINT32_MAX consumes its position on the wire but has no bar or clock effect.
+        self.late_events += int((~good & (a["symbol_id"] != 0xFFFFFFFF)).sum())
         original_indices = np.flatnonzero(good)
         a = a[good]
         if not len(a):
@@ -98,7 +165,7 @@ class QuoteBars:
                 self.rows.clear()
                 self.times.clear()
                 self.marks.clear()
-                self.previous[:] = np.nan
+                self.previous[self.active.current() if self.active else slice(None)] = np.nan
                 self.boundary = (ts // self.bar_ns - self.window_bars) * self.bar_ns
             while ts >= self.boundary:
                 self._close()
@@ -110,6 +177,8 @@ class QuoteBars:
                     )
                     self.bar_recv_ns = int(batch.packet_recv_ns[packet])
                 self.boundary += self.bar_ns
+            if self.active:
+                self.active.append_host(segment["symbol_id"])
             is_quote = segment["kind"] == QUOTE
             is_halt = (segment["kind"] == CONDITION) & ((segment["flags"] & HALTED) != 0)
             quote = segment[is_quote | is_halt]
@@ -168,8 +237,9 @@ class QuoteBars:
     def reset_marks(self) -> None:
         """Unknown missing updates (sequence gap): require refreshed marks and a new return
         endpoint."""
-        self.mid[:] = np.nan
-        self.previous[:] = np.nan
+        ids = self.active.current() if self.active else slice(None)
+        self.mid[ids] = np.nan
+        self.previous[ids] = np.nan
 
     def counts(self) -> np.ndarray:
         """``uint64[5]``: events, quotes, trades, invalid_quotes, late_events."""

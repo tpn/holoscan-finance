@@ -81,6 +81,8 @@ class IngestStats:
         self.packets = self.received_messages = self.messages = 0
         self.dropped = self.ring_dropped = 0
         self.malformed_packets = self.decode_malformed = self.stale_packets = 0
+        self.routing = None
+        self.unknown = self.additions = 0
         self.out_of_order_packets = self.non_udp_frames = self.bursts = 0
         self.last_packet_wall_ns = self.drain_host_ns = 0
         self.packet_batches = self.packet_batches_decoded = self.event_batches = 0
@@ -96,6 +98,11 @@ class IngestStats:
         self.reset_stalls()
 
     # ---- receive ring and arrival buckets ---------------------------------------------
+    def routing_report(self) -> dict:
+        if self.routing is None:
+            return {}
+        return dict(routing=self.routing, unknown=self.unknown, added_book_hits=self.additions)
+
     def add_bucket(self, recv_ns: int, msgs: int) -> None:
         """Count ``msgs`` into the arrival bucket of ``recv_ns``. The caller holds ``lock``."""
         b = recv_ns // self.BUCKET_NS

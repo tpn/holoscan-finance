@@ -131,7 +131,7 @@ def _packet(d, L, midnight, universe, write, base, cols):
             or (k == _STATUS and not known)
             or np.uint64(t) < np.uint64(midnight)
             or np.uint64(t) >= np.uint64(end)
-            or _u16(d, e + _SECURITYID) >= universe
+            or _u16(d, e + _SECURITYID) >= min(universe, 0xFFFF)
             or (j > 0 and t < prev)
         ):
             return 2, 0, count, seq

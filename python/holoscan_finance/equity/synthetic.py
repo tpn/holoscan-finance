@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import logging
 import struct
+from datetime import date, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -151,20 +152,82 @@ def fuzz(payloads: list[bytes], count: int, seed: int = 7) -> list[bytes]:
     return out
 
 
-def _check_unit_size(max_events_per_packet: int) -> None:
-    if not 1 <= max_events_per_packet <= MAX_EVENTS:
-        raise ValueError(f"max_events_per_packet must be 1..{MAX_EVENTS}")
+def _unit_size(size: int | None, version: int) -> int:
+    limit = sbe.MAX_ENTRIES_V1 if version else MAX_EVENTS
+    if size is None:
+        return limit
+    if not 1 <= size <= limit:
+        raise ValueError(f"max_events_per_packet must be 1..{limit}")
+    return size
+
+
+def _letters(code: int, width: int) -> str:
+    return "".join(chr(ord("A") + code // 26**i % 26) for i in range(width))
+
+
+def sparse_directory(equities: int, roots: int, reload_strikes: int) -> tuple[list[str], list[int]]:
+    """Synthetic PerfectHash ticker grid in BookId order. Each option word packs
+    base-27 root, days since 2000, put bit and strike in thousandths. Intraday
+    additions append strike 100 for up to ten weekly expiries on both sides."""
+    if not 0 <= equities <= 26**4 or not 0 <= roots <= 1500 or not equities + roots:
+        raise ValueError("expected 1..456976 equity symbols or 1..1500 option roots")
+    if not 0 <= reload_strikes <= roots * 20:
+        raise ValueError("reload-strikes requires options, up to 20 contracts per root")
+    symbols = [_letters(i * 7919, 4) for i in range(equities)]
+    keys = [int.from_bytes(s.ljust(8).encode("ascii"), "little") for s in symbols]
+    grid, additions = [], []
+    for week in range(10):
+        expiry = date(2027, 1, 15) + timedelta(weeks=week)
+        days = (expiry - date(2000, 1, 1)).days
+        for strike in range(50, 101):
+            for put, side in enumerate("CP"):
+                suffix = f"{expiry:%y%m%d}{side}{strike * 1000:08d}"
+                bits = (days << 28) | (put << 27) | (strike * 1000)
+                (additions if strike == 100 else grid).append((suffix, bits))
+    for entries, count in ((grid, roots * 1000), (additions, reload_strikes)):
+        for i in range(roots):
+            if not count:
+                break
+            root = _letters(i, 3)
+            code = 0
+            for letter in root:
+                code = code * 27 + ord(letter) - ord("A") + 1
+            for suffix, bits in entries[:count]:
+                symbols.append(root + "   " + suffix)
+                keys.append((code << 44) | bits)
+            count -= min(count, len(entries))
+    return symbols, keys
+
+
+def _option_books(lo: int, hi: int, initial: int, additions: int, split: int) -> np.ndarray:
+    """Three updates sweep the directory, then one updates a hot book. Insert
+    the new strikes at the midpoint, while retaining the original hot set."""
+    index = np.arange(lo, hi)
+    sweep = index - index // 4
+    after = index >= split
+    books = (sweep - after * additions) % initial
+    first = split - split // 4
+    new = (sweep >= first) & (sweep < first + additions)
+    books[new] = initial + sweep[new] - first
+    hot = index % 4 == 3
+    old_hot = min(initial, 1024)
+    slot = (index[hot] // 4) % (old_hot + after[hot] * min(additions, 256))
+    books[hot] = np.where(slot < old_hot, slot, initial + slot - old_hot)
+    return books
 
 
 def synthetic_tape(
     out_dir: str | Path,
     *,
     date: str = "2026-06-01",
-    symbols: int = 500,
+    symbols: int | None = None,
     packets: int = 20000,
     seconds: int = 600,
-    max_events_per_packet: int = MAX_EVENTS,
+    max_events_per_packet: int | None = None,
     seed: int = 7,
+    wire_version: int = 0,
+    options_roots: int | None = None,
+    reload_strikes: int = 0,
 ) -> dict:
     """Write ``events.bin`` (time ordered within 09:30 New York + [0, ``seconds``)) and
     ``manifest.json`` in the ``open_tape`` format; returns the manifest.
@@ -175,19 +238,43 @@ def synthetic_tape(
     a common market factor, with spreads inside the bar rules, and anomalies are rare: most
     symbols keep a complete return window, so risk windows have eligible instruments.
     """
-    if not 1 <= symbols <= 10000:
-        raise ValueError("symbols must be 1..10000 (the manifest limit)")
+    if wire_version not in (0, 1):
+        raise ValueError("wire-version must be 0 or 1")
+    if options_roots is not None and not 1 <= options_roots <= 1500:
+        raise ValueError("options-roots must be 1..1500")
+    if not wire_version and (options_roots or reload_strikes):
+        raise ValueError("options require --wire-version 1")
+    if symbols is None:
+        symbols = 0 if options_roots else 500
+    if not wire_version and not 1 <= symbols <= 10000:
+        raise ValueError("symbols must be 1..10000 (the v0 manifest limit)")
     if packets < 1:
         raise ValueError("packets must be positive")
     if not 1 <= seconds < 86400 - _SESSION_START_S:
         raise ValueError("seconds must keep the session and its end marker inside the day")
-    _check_unit_size(max_events_per_packet)
+    max_events_per_packet = _unit_size(max_events_per_packet, wire_version)
+    events = packets * max_events_per_packet
+    split = (packets // 2) * max_events_per_packet
+    if reload_strikes and (
+        not split or events - events // 4 - (split - split // 4) < reload_strikes
+    ):
+        raise ValueError("too few packets to exercise the requested reload")
+    profile_fields = {}
+    if wire_version:
+        labels, keys = sparse_directory(symbols, options_roots or 0, reload_strikes)
+        symbols = len(labels)
+        profile_fields = dict(
+            wire_version=1, instrument_keys=keys, initial_size=symbols - reload_strikes
+        )
+        if reload_strikes:
+            profile_fields["reload_sequence"] = split + 1
+    else:
+        labels = [f"SYN{i:05d}.N" for i in range(symbols)]
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(seed)
     start_ns = day_start_ns(date) + _SESSION_START_S * 10**9
     span = seconds * 10**9
-    events = packets * max_events_per_packet
     model = _SymbolModel(rng, symbols, seconds)
     profile = np.zeros(-(-seconds // 60), np.int64)
     kinds = np.zeros(4, np.int64)
@@ -197,7 +284,10 @@ def synthetic_tape(
             hi = min(lo + _CHUNK, events)
             # Equal event counts per equal time slice keep the tape time ordered chunk by chunk.
             offset = np.sort(rng.integers(span * lo // events, span * hi // events, hi - lo))
-            rows = model.observations(rng, offset)
+            books = None
+            if options_roots:
+                books = _option_books(lo, hi, symbols - reload_strikes, reload_strikes, split)
+            rows = model.observations(rng, offset, books)
             rows["timestamp_ns"] = start_ns + offset
             rows.tofile(target)
             profile += np.bincount(offset // (60 * 10**9), minlength=len(profile))
@@ -206,7 +296,8 @@ def synthetic_tape(
     manifest = {
         "format": MANIFEST_FORMAT,
         "date": date,
-        "symbols": [f"SYN{i:05d}.N" for i in range(symbols)],
+        "symbols": labels,
+        **profile_fields,
         "events": events,
         "kinds": {
             "quotes": int(kinds[QUOTE]),
@@ -222,7 +313,9 @@ def synthetic_tape(
         ],
         "synthetic": {"seed": seed},
     }
-    (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    with (out / "manifest.json").open("w") as target:
+        json.dump(manifest, target, indent=None if wire_version else 2)
+        target.write("\n")
     logger.info("synthetic tape: %d observations, %d symbols at %s", events, symbols, out)
     return manifest
 
@@ -256,10 +349,12 @@ class _SymbolModel:
         market = self.market[offset // 10**9] * self.beta[sym]
         return np.exp(self.log_base[sym] + market + idio)
 
-    def observations(self, rng: np.random.Generator, offset: np.ndarray) -> np.ndarray:
+    def observations(
+        self, rng: np.random.Generator, offset: np.ndarray, books: np.ndarray | None = None
+    ) -> np.ndarray:
         n = len(offset)
         rows = np.zeros(n, EVENT_DTYPE)
-        sym = rng.integers(0, self.symbols, n)
+        sym = rng.integers(0, self.symbols, n) if books is None else books
         kind = rng.choice(np.array([QUOTE, TRADE, CONDITION], np.uint8), n, p=_KIND_P)
         mid = self._mids(rng, sym, offset)
         half = self.half_spread[sym]
@@ -288,7 +383,7 @@ def synthetic_capture(
     *,
     sender_port: int = 40000,
     dst_port: int = 26400,
-    max_events_per_packet: int = MAX_EVENTS,
+    max_events_per_packet: int | None = None,
     start_seq: int = 1,
     drop_every: int = 0,
     encoder: str = "numpy",
@@ -306,7 +401,6 @@ def synthetic_capture(
     ``next_sequence`` follows the marker. Record times are the event time of each packet's
     last observation.
     """
-    _check_unit_size(max_events_per_packet)
     if not (1 <= sender_port <= 65535 and 1 <= dst_port <= 65535):
         raise ValueError("UDP ports must be 1..65535")
     if start_seq < 1:
@@ -316,6 +410,15 @@ def synthetic_capture(
     if encoder not in ENCODERS:
         raise ValueError(f"encoder must be one of {ENCODERS}")
     manifest, rows = open_tape(tape_dir)
+    version = manifest.get("wire_version", 0)
+    max_events_per_packet = _unit_size(max_events_per_packet, version)
+    keys = None
+    if version:
+        if encoder != "numpy":
+            raise ValueError("sparse SBE capture requires --encoder numpy")
+        if "reload_sequence" in manifest and start_seq != 1:
+            raise ValueError("directory reload requires the tape's original sequence")
+        keys = np.asarray(manifest["instrument_keys"], dtype=np.uint64)
     midnight_ns = day_start_ns(manifest["date"])
     n_units = -(-len(rows) // max_events_per_packet)
     sent = np.ones(n_units, bool)
@@ -328,7 +431,7 @@ def synthetic_capture(
     framing = (
         _GpuFrameWriter(sender_port, dst_port, midnight_ns, max_events_per_packet, gpu_device)
         if encoder == "gpu"
-        else _FrameWriter(sender_port, dst_port, midnight_ns, max_events_per_packet)
+        else _FrameWriter(sender_port, dst_port, midnight_ns, max_events_per_packet, keys)
     )
     sequence = start_seq
     with open(pcap_path, "wb") as f:
@@ -356,7 +459,7 @@ def synthetic_capture(
         marker = np.zeros(1, dtype=EVENT_DTYPE)
         marker["timestamp_ns"] = manifest["end_ns"]
         marker["kind"] = CONDITION
-        unit, count = pack_events(marker, sequence, midnight_ns)
+        unit, count = pack_events(marker, sequence, midnight_ns, instrument_keys=keys)
         counts["packets"] += 1
         counts["events"] += 1
         counts["messages"] += count
@@ -373,17 +476,27 @@ class _FrameWriter:
     IPv4 and UDP prefix depends on the payload length alone, so one ``udp_frame`` per distinct
     length gives every frame its headers, checksum included."""
 
-    def __init__(self, src_port: int, dst_port: int, midnight_ns: int, unit_events: int) -> None:
+    def __init__(
+        self,
+        src_port: int,
+        dst_port: int,
+        midnight_ns: int,
+        unit_events: int,
+        keys: np.ndarray | None = None,
+    ) -> None:
         self._ports = dict(src_port=src_port, dst_port=dst_port)
         self._midnight_ns, self._unit_events = midnight_ns, unit_events
         self._prefix: dict[int, np.ndarray] = {}
+        self._keys = keys
 
     def records(
         self, rows: np.ndarray, sequence: int, kept: np.ndarray, stamps: np.ndarray
     ) -> bytes:
         """The pcap records of the ``kept`` packets of ``rows`` packed from ``sequence``, each
         stamped from ``stamps`` (one per kept packet)."""
-        data, offsets, lengths, _ = pack_units(rows, sequence, self._midnight_ns, self._unit_events)
+        data, offsets, lengths, _ = pack_units(
+            rows, sequence, self._midnight_ns, self._unit_events, instrument_keys=self._keys
+        )
         return self.frames(data, offsets[kept], lengths[kept], stamps)
 
     def frames(

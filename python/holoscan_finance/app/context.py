@@ -55,11 +55,18 @@ class RunContext(Protocol):
 
 
 def register_replay(
-    directory: ReplayDirectory, *, tape: str, pcap: str, sender_port: int | None = None
+    directory: ReplayDirectory,
+    *,
+    tape: str,
+    pcap: str,
+    sender_port: int | None = None,
+    dense_risk: bool = False,
 ) -> ReplayGenerations:
     """Publish the tape's manifest as the first generation, sent from ``sender_port`` (default:
     the capture's most common UDP source port), and return the hook for later passes."""
     manifest, _ = open_tape(tape)
+    if dense_risk and manifest.get("wire_version") and len(manifest["symbols"]) > 65535:
+        raise ValueError("use --risk-mode sparse-topk for directories beyond the v0 ID range")
     base = {
         **manifest,
         "format": MANIFEST_FORMAT,
@@ -141,7 +148,11 @@ class EquityContext:
         replay_generations = None
         if args.ingest == "replay" and not args.plan_only:
             replay_generations = register_replay(
-                directory, tape=args.tape, pcap=args.pcap, sender_port=args.replay_sender_port
+                directory,
+                tape=args.tape,
+                pcap=args.pcap,
+                sender_port=args.replay_sender_port,
+                dense_risk=args.risk_mode == "dense",
             )
         return cls(
             args=args,
@@ -215,6 +226,7 @@ class EquityContext:
                 "stale_packets": ingest.stale_packets,
                 "malformed_packets": ingest.malformed_packets,
                 "decode_malformed": ingest.decode_malformed,
+                **ingest.routing_report(),
                 "event_batches": ingest.event_batches,
                 "retries": ingest.retries,
                 "replay": ingest.replay,
@@ -231,6 +243,11 @@ class EquityContext:
             },
             "risk": {
                 "analyzed": risk.analyzed,
+                **(
+                    {k: (results.live or {}).get(k) for k in ("active", "eligible", "pairs")}
+                    if self.args.risk_mode == "sparse-topk"
+                    else {}
+                ),
                 "windows_received": risk.windows_received,
                 "windows_superseded": risk.windows_superseded,
                 "gate_waits": risk.gate_waits,

@@ -72,6 +72,16 @@ def slide(old_times: np.ndarray, times: np.ndarray) -> tuple[int, int] | None:
     return expired, len(times) - shared
 
 
+RISK_MODES = ("dense", "sparse-topk")
+
+
+def validate_risk(risk_mode, topk_cov):
+    if risk_mode not in RISK_MODES:
+        raise ValueError(f"risk_mode must be one of {RISK_MODES}")
+    if not isinstance(topk_cov, int) or not 24 <= topk_cov <= 2048:
+        raise ValueError("topk_cov must be an integer in 24..2048")
+
+
 class CovarianceEngine:
     """Incremental window statistics; ``update`` returns one result dict per window.
 
@@ -82,7 +92,18 @@ class CovarianceEngine:
     every growth window after it (a longer window grows them, keeping the statistics).
     """
 
-    def __init__(self, backend="cpu", *, bar_seconds=5, gpu_device=0, window_bars=None):
+    def __init__(
+        self,
+        backend="cpu",
+        *,
+        bar_seconds=5,
+        gpu_device=0,
+        window_bars=None,
+        risk_mode="dense",
+        topk_cov=256,
+    ):
+        validate_risk(risk_mode, topk_cov)
+        self.risk_mode, self.topk_cov = risk_mode, topk_cov
         if backend not in ("cpu", "gpu"):
             raise ValueError("backend must be cpu or gpu")
         self.backend, self.bar_seconds, self.gpu_device = backend, bar_seconds, gpu_device
@@ -94,6 +115,11 @@ class CovarianceEngine:
 
             cp.cuda.Device(gpu_device).use()
             self.xp = cp
+        if risk_mode == "sparse-topk":
+            from .sparse_risk import SparseRisk
+
+            self._core = SparseRisk(self.xp, self.annualize, topk_cov)
+        elif backend == "gpu":
             self._core = _GpuCore(cp, gpu_device, self.annualize)
         else:
             self._core = _CpuCore(self.annualize)
@@ -109,6 +135,8 @@ class CovarianceEngine:
         """Forget the window and the statistics: the next update rebuilds."""
         self.times = self.parts = None
         self.calls = 0
+        if self.risk_mode == "sparse-topk":
+            self._core.reset()
 
     def update(
         self,
@@ -119,6 +147,8 @@ class CovarianceEngine:
         force_rebuild=False,
         return_matrix=False,
         observed_variance=None,
+        book_ids=None,
+        universe=None,
     ):
         """One immutable window; the timer includes the input copies, the statistics and the
         transfer of the compact results (GPU: synchronized before it returns), and holds
@@ -134,6 +164,11 @@ class CovarianceEngine:
         caller's current stream. ``observed_variance`` optionally supplies the
         per-instrument sample variance used for eligibility and display order, so a
         separately computed CPU comparison uses identical coordinates.
+
+        In sparse-topk mode, optional ``book_ids`` maps active columns to their stable
+        IDs in ``universe``. The returned ``annual_vol`` covers all eligible books.
+        ``matrix`` (if requested), probes, pairs and mean correlation refer only to
+        ``covariance_indices``, the highest-variance K eligible books in BookId order.
         """
         times = np.asarray(times, dtype=np.int64)
         n = len(times)
@@ -143,6 +178,20 @@ class CovarianceEngine:
         width = _width(source, n)
         if width is None or n < 2 or np.any(np.diff(times) <= 0):
             raise ValueError(_INVALID)
+        if self.risk_mode == "sparse-topk":
+            return self._core.update(
+                source,
+                times,
+                width,
+                is_parts=parts is not None,
+                book_ids=book_ids,
+                universe=universe,
+                force_rebuild=force_rebuild,
+                observed_variance=observed_variance,
+                return_matrix=return_matrix,
+            )
+        if book_ids is not None:
+            raise ValueError("compact columns require risk_mode='sparse-topk'")
         _hold_collector()
         try:
             started = time.perf_counter()

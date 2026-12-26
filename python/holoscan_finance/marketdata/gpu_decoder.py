@@ -33,13 +33,58 @@ class DecodeCounts:
     messages: int
     stale: int
     malformed: int
+    unknown: int = 0
+    additions: int = 0
 
 
 class GpuSbeDecoder:
     """Stale-port mask, one-pass GPU decode and batch assembly for one source instance."""
 
-    def __init__(self, gpu_device: int = 0) -> None:
+    def __init__(self, gpu_device: int = 0, *, policy="RejectPacket", layout="auto") -> None:
         self.gpu_device = gpu_device
+        self._policy, self._layout = policy, layout
+        self._directory = self._router = None
+
+    def prepare(self, directory: FeedDirectory | None) -> None:
+        """Stage a replay's images before starting its drain, or on a new live manifest."""
+        if directory is self._directory:
+            return
+        router = None
+        if directory is not None and directory.wire_version:
+            import cupy as cp
+
+            from .routing import CompactPilot
+
+            # Another pass can advance the generation without changing the
+            # ordered keys or the sequence schedule. Reuse only an exact match.
+            previous = self._directory
+            if (
+                self._router is not None
+                and directory.initial_size == previous.initial_size
+                and directory.reload_sequence == previous.reload_sequence
+                and np.array_equal(directory.instrument_keys, previous.instrument_keys)
+            ):
+                router = self._router
+            else:
+                with cp.cuda.Device(self.gpu_device):
+                    router = CompactPilot.from_directory(
+                        directory, policy=self._policy, layout=self._layout
+                    )
+        self._router, self._directory = router, directory
+
+    def routing(self) -> dict | None:
+        if self._router is None:
+            return None
+        epoch = self._router.snapshot()
+        return dict(
+            layout=self._router.layout,
+            policy=epoch.policy,
+            initial=epoch.before.count,
+            final=epoch.after.count,
+            reload_sequence=self._directory.reload_sequence,
+            initial_bytes=epoch.before.nbytes,
+            final_bytes=epoch.after.nbytes,
+        )
 
     def decode(
         self,
@@ -63,8 +108,10 @@ class GpuSbeDecoder:
         import cupy as cp
 
         with cp.cuda.Device(self.gpu_device):
+            self.prepare(directory)
             dec = decode_packets(
                 slots,
+                router=self._router,
                 header=header,
                 midnight_ns=directory.midnight_ns,
                 universe=directory.universe,
@@ -75,7 +122,7 @@ class GpuSbeDecoder:
         malformed = int(((dec.status != 0) & keep).sum())
         idx = np.flatnonzero(ok)
         if not len(idx):
-            return [], DecodeCounts(0, stale, malformed)
+            return [], DecodeCounts(0, stale, malformed, dec.unknown)
         batch = GpuReplayBatch(
             dec.columns,
             directory.generation,
@@ -85,4 +132,6 @@ class GpuSbeDecoder:
             recv_ns[idx],
             int(recv_ns[idx[-1]]),
         )
-        return [batch], DecodeCounts(int(dec.wire_count[idx].sum()), stale, malformed)
+        return [batch], DecodeCounts(
+            int(dec.wire_count[idx].sum()), stale, malformed, dec.unknown, dec.additions
+        )

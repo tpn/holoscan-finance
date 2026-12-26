@@ -32,6 +32,8 @@ class RollingRiskOp(hs.Operator):
     validate = hs.Output("validate", hs.pyobject)
 
     backend = hs.Param("gpu", allowed=["gpu", "cpu"], description="covariance engine backend")
+    risk_mode = hs.Param("dense", allowed=["dense", "sparse-topk"])
+    topk_cov = hs.Param(256, range=(24, 2048), description="sparse-topk pairwise capacity")
     executor = hs.Param(
         "inline",
         allowed=["inline", "process"],
@@ -104,6 +106,8 @@ class RollingRiskOp(hs.Operator):
         self._risk = RollingRisk(
             backend=self.backend,
             executor=self.executor,
+            risk_mode=self.risk_mode,
+            topk_cov=self.topk_cov,
             bar_seconds=self.bar_seconds,
             gpu_device=self.gpu_device,
             min_interval_ns=self.min_interval_us * 1000,

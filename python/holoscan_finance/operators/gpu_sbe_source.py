@@ -46,6 +46,8 @@ class _GpuSbeSourceBase(hs.Operator):
 
     events = hs.Output("events", hs.pyobject)
 
+    unknown_policy = hs.Param("RejectPacket", allowed=["RejectPacket", "DropUnknownObservation"])
+    router_layout = hs.Param("auto", allowed=["auto", "Packed16", "Split12", "Tag16"])
     batch_size = hs.Param(
         131072, range=(1, 4_194_304), description="max SBE entries (observations) per batch"
     )
@@ -135,9 +137,13 @@ class _GpuSbeSourceBase(hs.Operator):
         return stats
 
     def _new_ingest(self) -> GpuIngest:
+        decoder = GpuSbeDecoder(
+            self.gpu_device, policy=self.unknown_policy, layout=self.router_layout
+        )
+        decoder.prepare(self._knob.get() if self._knob is not None else None)
         return GpuIngest(
             stats=self._stats,
-            decoder=GpuSbeDecoder(self.gpu_device),
+            decoder=decoder,
             ring_size=self.ring_size,
             batch_size=self.batch_size,
             keep_alive=self.keep_alive,

@@ -52,7 +52,9 @@ int main() {
     std::printf("\"LastQty\": [%u, %u, %u, %u], ", (unsigned)E::lastQtyId(), (unsigned)E::lastQtyEncodingOffset(), (unsigned)E::lastQtyEncodingLength(), (unsigned)E::lastQtyNullValue());
     std::printf("\"SecurityID\": [%u, %u, %u], ", (unsigned)E::securityIDId(), (unsigned)E::securityIDEncodingOffset(), (unsigned)E::securityIDEncodingLength());
     std::printf("\"EntryType\": [%u, %u, %u], ", (unsigned)E::entryTypeId(), (unsigned)E::entryTypeEncodingOffset(), (unsigned)E::entryTypeEncodingLength());
-    std::printf("\"SecurityTradingStatus\": [%u, %u, %u]}, ", (unsigned)E::securityTradingStatusId(), (unsigned)E::securityTradingStatusEncodingOffset(), (unsigned)E::securityTradingStatusEncodingLength());
+    std::printf("\"SecurityTradingStatus\": [%u, %u, %u], ", (unsigned)E::securityTradingStatusId(), (unsigned)E::securityTradingStatusEncodingOffset(), (unsigned)E::securityTradingStatusEncodingLength());
+    std::printf("\"InstrumentKey\": [%u, %u, %u, %llu]}, ", (unsigned)E::instrumentKeyId(), (unsigned)E::instrumentKeyEncodingOffset(), (unsigned)E::instrumentKeyEncodingLength(), (unsigned long long)E::instrumentKeyNullValue());
+    std::printf("\"keySinceVersion\": %u, ", (unsigned)E::instrumentKeySinceVersion());
     std::printf("\"EntryType\": {\"Quote\": %u, \"Trade\": %u, \"TradingStatus\": %u}, ",
                 (unsigned)EntryType::Quote, (unsigned)EntryType::Trade, (unsigned)EntryType::TradingStatus);
     std::printf("\"SecurityTradingStatus\": {\"TradingHalt\": %u, \"ReadyToTrade\": %u, \"NULL_VALUE\": %u}}\n",
@@ -92,7 +94,7 @@ def generated(tmp_path_factory) -> Path:
             "-Dsbe.validation.warnings.fatal=true",
             "-jar",
             jar,
-            str(sbe.SCHEMA_PATH),
+            str(sbe.SCHEMA_V1_PATH),
         ]
     )
     assert run.returncode == 0, run.stdout + run.stderr
@@ -108,7 +110,7 @@ def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated, tmp_p
     )
     assert build.returncode == 0, build.stderr
     tool = json.loads(_run([str(tmp_path / "probe")]).stdout)
-    s = sbe.SCHEMA
+    s = sbe.SCHEMA_V1
     assert (tool["schemaId"], tool["version"], tool["templateId"]) == (
         s.schema_id,
         s.version,
@@ -117,7 +119,10 @@ def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated, tmp_p
     assert tool["rootBlockLength"] == s.root.size == sbe.ROOT_BLOCK_LENGTH
     assert tool["headerLength"] == s.header.size == sbe.HEADER.size
     assert tool["groupSizeLength"] == s.group_size.size == sbe.GROUP_SIZE.size
-    assert tool["entryBlockLength"] == s.entries.size == sbe.ENTRY_BLOCK_LENGTH
+    assert tool["entryBlockLength"] == s.entries.size == sbe.ENTRY_BLOCK_LENGTH_V1 == 56
+    assert tool["keySinceVersion"] == s.version == 1
+    assert tool["entries"]["InstrumentKey"] == [5003, sbe.ENTRY_BLOCK_LENGTH, 8, 2**64 - 1]
+    assert s.entries.fields[:-1] == sbe.SCHEMA.entries.fields
     assert tool["groupId"] == s.group_id
     seq = s.root["SeqNum"]
     assert tool["seqNum"] == [seq.id, seq.offset, seq.size]
@@ -138,10 +143,13 @@ def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated, tmp_p
     }
 
 
-def test_generated_codec_decodes_the_golden_bytes(generated, tmp_path):
+@pytest.mark.parametrize("version", [0, 1])
+def test_generated_codec_decodes_the_golden_bytes(generated, tmp_path, version):
     """The reference codec reads the hand-transcribed golden packet as the codec does."""
     from library.test_sbe_codec import GOLDEN
+    from library.test_sparse_sbe import GOLDEN_V1
 
+    packet = GOLDEN_V1 if version else GOLDEN
     src = tmp_path / "decode.cpp"
     program = r"""
 #include <cstdio>
@@ -164,18 +172,19 @@ int main() {
                     (long long)e.bidPx().mantissa(), (long long)e.offerPx().mantissa(),
                     (long long)e.lastPx().mantissa(), e.bidSize(), e.offerSize(), e.lastQty(),
                     (unsigned)e.securityID(), (unsigned)e.entryType(), (unsigned)e.securityTradingStatus());
+        std::printf(" %llu", (unsigned long long)e.instrumentKey());
     }
     std::printf(" %zu\n", (size_t)m.encodedLength());
     return 0;
 }
 """
-    src.write_text(program.replace("GOLDEN_BYTES", ",".join(str(b) for b in GOLDEN)))
+    src.write_text(program.replace("GOLDEN_BYTES", ",".join(str(b) for b in packet)))
     build = _run(["g++", "-std=c++17", f"-I{generated}", str(src), "-o", str(tmp_path / "decode")])
     assert build.returncode == 0, build.stderr
     run = _run([str(tmp_path / "decode")])
     assert run.returncode == 0
     fields = run.stdout.split()
-    seq, entries = sbe.parse_packet(GOLDEN)
+    seq, entries = sbe.parse_packet(packet, wire_version=version)
     e = entries[0]
     assert fields == [
         str(seq),
@@ -189,6 +198,7 @@ int main() {
         str(int(e["SecurityID"])),
         str(int(e["EntryType"])),
         str(int(e["SecurityTradingStatus"])),
-        str(len(GOLDEN) - sbe.HEADER.size),
+        str(int(e["InstrumentKey"]) if version else sbe.INSTRUMENT_KEY_NULL),
+        str(len(packet) - sbe.HEADER.size),
     ]
     assert sys.byteorder == "little"  # the probe prints the buffer's native reading

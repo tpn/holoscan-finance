@@ -44,6 +44,7 @@ class HostSbeDecoder:
                     generation=directory.generation,
                     midnight_ns=directory.midnight_ns,
                     universe=directory.universe,
+                    directory=directory,
                 )
             except (ValueError, struct.error):
                 malformed += 1

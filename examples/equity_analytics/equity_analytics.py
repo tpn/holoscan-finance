@@ -40,6 +40,8 @@ def compose(args: argparse.Namespace, ctx: EquityContext) -> tuple[hs.Graph, Lan
     helpers = sorted(ctx.cpus.helper)
     gpu_front_end = args.ingest in ("gpudirect", "replay")
     gpu_common = dict(
+        unknown_policy=args.unknown_policy,
+        router_layout=args.router_layout,
         batch_size=args.batch_messages,
         ring_size=args.ring_size,
         gpu_device=args.gpu_device,
@@ -104,6 +106,7 @@ def compose(args: argparse.Namespace, ctx: EquityContext) -> tuple[hs.Graph, Lan
         "bars",
         backend="gpu" if gpu_front_end else "cpu",
         gpu_device=args.gpu_device,
+        risk_mode=args.risk_mode,
         **ctx.settings.as_params(),
         directory=directory,
         stats=Ref(ctx.bars_stats),
@@ -124,6 +127,8 @@ def compose(args: argparse.Namespace, ctx: EquityContext) -> tuple[hs.Graph, Lan
         poll_period_us=args.risk_poll_us,
         cpu_threads=args.cpu_threads,
         full_window_bars=ctx.settings.window_bars,
+        risk_mode=args.risk_mode,
+        topk_cov=args.topk_cov,
         worker_cpus=sorted(ctx.cpus.worker),
         directory=directory,  # a CPU worker is tuned for each universe before its first window
         cross_check=compare,

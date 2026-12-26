@@ -82,7 +82,11 @@ def bench_parser() -> argparse.ArgumentParser:
         help="also build CPU bars from the same decoded stream and compare every window, then "
         "compare every closed bar with a host decode of the capture",
     )
-    g.add_argument("--risk", choices=("none", "gpu"), default="none", help="add the GPU risk lane")
+    g.add_argument(
+        "--risk",
+        choices=("none", "gpu"),
+        help="add the GPU risk lane (default on with sparse-topk)",
+    )
     g.add_argument(
         "--interval", type=float, default=d.interval_s, help="minimum seconds between risk runs"
     )
@@ -115,6 +119,8 @@ def normalize_bench(args: argparse.Namespace) -> argparse.Namespace:
         if not args.plan_only:
             usage_error(f"--{flag} is required")
         setattr(args, flag, "none")  # the source's setup() needs a path; start() never runs
+    if args.risk is None:
+        args.risk = "gpu" if args.risk_mode == "sparse-topk" else "none"
     if args.loops < 1:
         usage_error("--loops must be at least 1: the bench is a finite run")
     if args.check and args.loops != 1:
@@ -170,7 +176,14 @@ class BenchContext:
         directory = ReplayDirectory(knob)
         # --plan-only compiles with placeholder paths and must not read them.
         generations = (
-            None if args.plan_only else register_replay(directory, tape=args.tape, pcap=args.pcap)
+            None
+            if args.plan_only
+            else register_replay(
+                directory,
+                tape=args.tape,
+                pcap=args.pcap,
+                dense_risk=args.risk == "gpu" and args.risk_mode == "dense",
+            )
         )
         ingest, bars, ref_bars, risk = IngestStats(), BarsStats(), BarsStats(), RiskStats()
         tap = CaptureTap()
@@ -251,6 +264,7 @@ class BenchContext:
             "stale_packets": ing.stale_packets + bars.stale_packets,
             "malformed_packets": ing.malformed_packets,
             "decode_malformed": ing.decode_malformed,
+            **ing.routing_report(),
             "ring_peak": ing.ring_peak(),
             "ring_waits": native.get("ring_waits"),
             "ring_wait_ms": native.get("ring_wait_ms"),
@@ -293,7 +307,13 @@ class BenchContext:
     def _risk_report(self) -> dict:
         r = self.risk_stats
         latency = percentiles(list(self.results.latencies_ms))
+        live = self.results.live or {}
         return {
+            **(
+                {k: live.get(k) for k in ("active", "eligible", "pairs")}
+                if self.args.risk_mode == "sparse-topk"
+                else {}
+            ),
             "analyzed": r.analyzed,
             "windows_superseded": r.windows_superseded,
             "late_activations": r.late_activations,

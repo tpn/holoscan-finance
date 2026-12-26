@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from ..marketdata.covariance import CovarianceEngine, gpu_name, slide
+from ..marketdata.covariance import CovarianceEngine, gpu_name, slide, validate_risk
 from ..payloads import BarWindow, RiskUpdate
 from ..telemetry.stats import RiskStats
 from . import workers
@@ -55,6 +55,8 @@ class RollingRisk:
         *,
         backend: str = "gpu",
         executor: str = "inline",
+        risk_mode: str = "dense",
+        topk_cov: int = 256,
         bar_seconds: int = 5,
         gpu_device: int = 0,
         min_interval_ns: int = 50_000_000,
@@ -73,6 +75,10 @@ class RollingRisk:
             raise ValueError("cross_check requires a CrossCheckGate")
         if host_variance and executor == "process":
             raise ValueError("host_variance needs the inline executor (workers rank on their own)")
+        validate_risk(risk_mode, topk_cov)
+        if risk_mode == "sparse-topk" and cross_check:
+            raise ValueError("cross_check compares dense risk only")
+        self.risk_mode, self.topk_cov = risk_mode, topk_cov
         self.backend, self.executor = backend, executor
         self.stats = stats if stats is not None else RiskStats()
         self._bar_seconds, self._gpu_device = bar_seconds, gpu_device
@@ -107,7 +113,13 @@ class RollingRisk:
             cp.cuda.Device(self._gpu_device).use()
             # The first query reads ~100 driver attributes under the GIL: never per window.
             gpu_name(cp, self._gpu_device)
-            warm_risk_kernels(self._gpu_device)
+            if self.risk_mode == "sparse-topk":
+                engine = self._make_engine()
+                ids = cp.arange(32, dtype=cp.uint32)
+                rows = cp.asarray(np.random.default_rng(0).normal(size=(4, 32)))
+                engine.update(rows, np.arange(4), book_ids=ids, universe=32)
+            else:
+                warm_risk_kernels(self._gpu_device)
 
     def stop(self) -> None:
         if self._pool is not None:
@@ -128,6 +140,8 @@ class RollingRisk:
         (call it again until then); ``wait``: return once the tuning is done. Otherwise a
         no-op."""
         if self.backend == "cpu" and self._pool is not None and self._future is None:
+            if self.risk_mode == "sparse-topk":
+                width = min(width, self.topk_cov)
             self._tuning.submit(self._pool, width)
             if wait:
                 self._tuning.wait()
@@ -173,26 +187,37 @@ class RollingRisk:
         result["finished_wall_ns"] = time.time_ns()
         return self._finish(window, result, rows_host, validated, started)
 
+    def _make_engine(self):
+        return CovarianceEngine(
+            self.backend,
+            bar_seconds=self._bar_seconds,
+            gpu_device=self._gpu_device,
+            window_bars=self._full_window_bars,
+            risk_mode=self.risk_mode,
+            topk_cov=self.topk_cov,
+        )
+
     def _update(self, window: BarWindow, validated: bool) -> tuple[dict, np.ndarray | None]:
         rows_host = observed = None
         if self._host_variance:
             rows_host = _host(window.rows)
             observed = np.var(rows_host, axis=0, ddof=1)
         if self._engine is None:
-            self._engine = CovarianceEngine(
-                self.backend,
-                bar_seconds=self._bar_seconds,
-                gpu_device=self._gpu_device,
-                window_bars=self._full_window_bars,
-            )
+            self._engine = self._make_engine()
         engine, update = self._engine, self._engine.update
+        kwargs = dict(
+            parts=window.parts,
+            observed_variance=observed,
+            book_ids=window.book_ids,
+            universe=window.universe,
+        )
         if window.generation != self._generation:
-            if engine.width != len(window.parts[0]):
-                # The first window of a universe allocates the workspaces: run it untimed.
-                update(None, window.times, parts=window.parts, observed_variance=observed)
+            if self.risk_mode == "dense" and engine.width != len(window.parts[0]):
+                # The first dense window of a universe allocates the workspaces: untimed.
+                update(None, window.times, **kwargs)
             engine.reset()
             self._generation = window.generation
-        result = update(None, window.times, parts=window.parts, observed_variance=observed)
+        result = update(None, window.times, **kwargs)
         if validated and rows_host is None:  # the CPU comparison's copy, after the result
             rows_host = _host(window.rows)
         return result, rows_host
@@ -218,11 +243,25 @@ class RollingRisk:
         window), plus the host copy a validated window carries."""
         times, generation = window.times, window.generation
         new = len(times)
-        if not full and self._sent is not None and self._sent[0] == generation:
+        # Compact columns can grow. Process workers receive a complete
+        # compact window and its own index on every submission.
+        if (
+            window.book_ids is None
+            and not full
+            and self._sent is not None
+            and self._sent[0] == generation
+        ):
             step = slide(self._sent[1], times)
             new = len(times) if step is None else step[1]
         rows = _host_rows(window.parts[len(times) - new :])
-        self._sent = (generation, times)
+        self._sent = (generation, times) if window.book_ids is None else None
+        kwargs = dict(
+            arrays=True,
+            risk_mode=self.risk_mode,
+            topk_cov=self.topk_cov,
+            book_ids=None if window.book_ids is None else _host(window.book_ids),
+            universe=window.universe,
+        )
         try:
             if self.backend == "gpu":
                 future = self._pool.submit(
@@ -233,7 +272,7 @@ class RollingRisk:
                     self._bar_seconds,
                     self._gpu_device,
                     self._full_window_bars,
-                    arrays=True,
+                    **kwargs,
                 )
             else:
                 future = self._pool.submit(
@@ -244,7 +283,7 @@ class RollingRisk:
                     self._bar_seconds,
                     self._cpu_threads,
                     self._full_window_bars,
-                    arrays=True,
+                    **kwargs,
                 )
         except BrokenExecutor as exc:
             # The worker died while idle: _collect records it as it records a failed job.

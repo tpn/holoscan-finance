@@ -122,6 +122,8 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     manifest, rows = open_tape(a.data)
+    if manifest.get("wire_version", 0):
+        raise SystemExit("For sparse SBE use --ingest replay with the generated pcap")
     sock = None
     used_ports = set()
     midnight_ns = day_start_ns(manifest["date"])

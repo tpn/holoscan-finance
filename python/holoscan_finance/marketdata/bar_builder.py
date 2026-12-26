@@ -67,11 +67,19 @@ class BarBuilder:
     sequence_gaps: int
     engine: QuoteBars | GpuQuoteBars | None
 
-    def __init__(self, settings: BarSettings, *, backend: str = "gpu", gpu_device: int = 0) -> None:
+    def __init__(
+        self,
+        settings: BarSettings,
+        *,
+        backend: str = "gpu",
+        gpu_device: int = 0,
+        risk_mode: str = "dense",
+    ) -> None:
         if backend not in ("gpu", "cpu"):
             raise ValueError(f"bars backend must be gpu or cpu, got {backend!r}")
         self.settings, self.backend, self.gpu_device = settings, backend, gpu_device
         self._gpu = backend == "gpu"
+        self.risk_mode = risk_mode
         self.generation, self.expected = None, 1
         self.stale_packets = self.sequence_gaps = 0
         self.engine = None
@@ -96,7 +104,9 @@ class BarBuilder:
         """A new engine for ``directory.symbols``; the next expected sequence is 1."""
         engine = GpuQuoteBars if self._gpu else QuoteBars
         with self._device(self._gpu):
-            self.engine = engine(directory.symbols, **self.settings.as_params())
+            self.engine = engine(
+                directory.symbols, risk_mode=self.risk_mode, **self.settings.as_params()
+            )
         self._symbols = directory.symbols
         self.generation, self.expected = directory.generation, 1
         self._first_ns = self._last_ns = None
@@ -132,6 +142,8 @@ class BarBuilder:
             engine.completed_bars,
             engine.bar_recv_ns,
             device=self._gpu,
+            book_ids=engine.active.closed if engine.active else None,
+            universe=len(self._symbols) if engine.active else None,
         )
 
     def _arrived(self) -> None:

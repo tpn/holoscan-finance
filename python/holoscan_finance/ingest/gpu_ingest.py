@@ -195,6 +195,10 @@ class GpuIngest:
         stats.timed("compute", marks, ("gather", "decode", "sync"), bursts=len(staged))
         stats.messages += counts.messages
         stats.decode_malformed += counts.malformed
+        if directory is not None and directory.wire_version:
+            stats.routing = self._decoder.routing()
+            stats.unknown += counts.unknown
+            stats.additions += counts.additions
         stats.stale_packets += counts.stale
         tap = self._tap
         if tap is not None and tap.active:
