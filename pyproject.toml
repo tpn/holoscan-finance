@@ -31,7 +31,11 @@ where = ["python"]
 include = ["holoscan_finance*"]
 
 [tool.setuptools.package-data]
-holoscan_finance = ["py.typed", "dashboard/webui/*.html", "ingest/native/*.cpp", "marketdata/*.xml"]
+holoscan_finance = [
+    "py.typed", "dashboard/webui/*.html", "marketdata/*.xml", "ingest/native/*.cpp",
+    "ingest/native/wire/*.cpp", "ingest/native/wire/*.hpp", "ingest/native/wire/*.cu",
+    "ingest/native/wire/CMakeLists.txt",
+]
 
 [tool.holoscan]
 cuda = 13

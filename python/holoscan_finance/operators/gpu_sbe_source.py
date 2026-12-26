@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """``GpuSbeSourceOp`` and ``GpuSbeReplaySourceOp``: GPU SBE sources with fused decode.
 
-Port: ``events`` (out, ``list[GpuReplayBatch]``, always one batch with device-resident
+Default port: ``events`` (out, ``list[GpuReplayBatch]``, always one batch with device-resident
 columns). Contract: ``OnClock(poll_period_us)``. Edge: ``events -> QuoteBarsOp(backend="gpu")``
 with ``lossless(4)`` in the same lane: the source is the entry of ``ingest`` and shares it
 with the bars, so no per-packet work crosses a lane. Decode is fused because ring rows stay
@@ -11,11 +11,16 @@ leased until decode synchronizes; the lease has one consumer by construction.
 (sized for 200k packets/s, 6M entries/s); ``GpuSbeReplaySourceOp`` replays a pcap from GPU
 memory through the same gather, ring, accounting and decode, with no NIC.
 Processor: ``ingest.gpu_ingest.GpuIngest``.
+
+For a finite native SBE v1 wire session the drain owns decode and quote bars. The
+``events`` port emits one final report with selected book states to a callback sink.
 """
 
 from __future__ import annotations
 
 import logging
+import math
+import struct
 from typing import Any
 
 import holoscan as hs
@@ -115,15 +120,19 @@ class _GpuSbeSourceBase(hs.Operator):
             self._stats.detach()
         self._ingest = self._drain = self._ring = None
 
+    def _reset_stats(self, front_end: str) -> IngestStats:
+        stats = self._stats = ref_obj(self.stats, IngestStats)
+        stats.reset(front_end=front_end)
+        stats.lane_cpus = lane_cpus()
+        self._pending = PendingEmits()
+        return stats
+
     def _begin(self, front_end: str) -> IngestStats:
         """Resolve the refs, reset the stats, activate the device and warm the kernels."""
         import cupy as cp
 
         self._knob, self._tap = self.directory.obj, self.tap.obj
-        stats = self._stats = ref_obj(self.stats, IngestStats)
-        stats.reset(front_end=front_end)
-        stats.lane_cpus = lane_cpus()
-        self._pending = PendingEmits()
+        stats = self._reset_stats(front_end)
         cp.cuda.Device(self.gpu_device).use()  # persists on the lane thread
         if self.gpu_pool_reserve:
             # A pool growth mid-stream is a cudaMalloc, which holds the CUDA lock the drain's
@@ -166,8 +175,15 @@ class GpuSbeSourceOp(_GpuSbeSourceBase):
     thread that stalls holding the GIL cannot stop NIC buffers from being recycled. Without
     the native helper (``native_drain`` False, ``HOLOSCAN_FINANCE_NATIVE_DRAIN=0`` or a
     failed build) the Python drain ``gpu-sbe-drain`` does the same work with the GIL.
+
+    With ``ingest="verbs-ud"`` or ``"udp-native"``, supply ``wire_session=Ref(session)``.
+    The session owns its GPU pipeline and packet buffers. Only the final report crosses
+    the interpreter boundary, so the lane can stall without delaying packet processing.
     """
 
+    ingest = hs.Param("gpudirect", allowed=["gpudirect", "verbs-ud", "udp-native"])
+    wire_session = hs.Param(Ref(), description="Ref(native SBE v1 receive session)")
+    wire_books = hs.Param([], description="Book IDs to sample in the final wire report")
     port = hs.Param(26400, range=(1, 65535), description="UDP destination port of the flow rule")
     pcie_address = hs.Param("0004:03:00.0", description="NIC PCIe address")
     daqiri_config = hs.Param(
@@ -201,12 +217,30 @@ class GpuSbeSourceOp(_GpuSbeSourceBase):
         self._daq = None
 
     def setup(self, spec: hs.OperatorSpec) -> None:
-        if not self.pcie_address:
-            raise ValueError("pcie_address must not be empty")
-        normalize_cpu_list(self.init_cpus, name="init_cpus")
+        if self.ingest == "gpudirect":
+            if self.wire_session:
+                raise ValueError("wire_session requires verbs-ud or udp-native")
+            if not self.pcie_address:
+                raise ValueError("pcie_address must not be empty")
+            normalize_cpu_list(self.init_cpus, name="init_cpus")
+        elif not self.wire_session or self.wire_session.obj.ingest != self.ingest:
+            raise ValueError(f"wire_session for {self.ingest} is required")
         super().setup(spec)
 
     def start(self) -> None:
+        if self.ingest != "gpudirect":
+            stats = self._reset_stats(self.ingest)
+            session = self.wire_session.obj
+            try:
+                with thread_mask(self._helper_mask()):
+                    session.start(self.gpu_device, self.drain_core)
+            except BaseException:
+                session.stop()
+                raise
+            self._drain = session
+            stats.frame_fetch = "native drain"
+            stats.opened = True
+            return
         stats = self._begin("gpudirect")
         daq = require_daqiri(gpu=True)
         # Built before daqiri_init: a cold build takes about 5 s, which must not pass with the
@@ -273,6 +307,43 @@ class GpuSbeSourceOp(_GpuSbeSourceBase):
             self.port,
             stats.frame_fetch,
         )
+
+    def compute(self, ctx: hs.ExecutionContext) -> None:
+        if self.ingest == "gpudirect":
+            return super().compute(ctx)
+        stats = self._stats
+        if stats.eof:
+            return
+        if not self._pending:
+            report = self._drain.poll()
+            if report is None:
+                return
+            stats.packets = report["packets"]
+            stats.received_messages = stats.packets * report["entries"]
+            stats.messages = report["observations"]
+            stats.dropped = report["gaps"] * report["entries"]
+            stats.decode_malformed = report["rejected"]
+            stats.decoded_batches = 1
+            self._pending.add(self.events, report | {"samples": self._wire_samples()})
+        sent = self._pending.flush()
+        self._sync_stats()
+        if sent:
+            stats.event_batches = 1
+            stats.eof = True
+
+    def _wire_samples(self) -> list[dict]:
+        """Copy requested sbe::State fields while the session still owns the books."""
+        if not self.wire_books or self._stats.dropped:
+            return []
+        # Two counters, four doubles, then a 60-double rolling return history.
+        rows = struct.iter_unpack("<QQ4d480x", self._drain.snapshot(self.wire_books))
+        names = ("mid", "trade", "previous", "volatility")
+        samples = []
+        for book, (stamp, volume, *prices) in zip(self.wire_books, rows, strict=True):
+            sample = dict(book=book, quote_time=stamp, volume=volume)
+            sample.update((k, v if math.isfinite(v) else None) for k, v in zip(names, prices))
+            samples.append(sample)
+        return samples
 
     def _drain_cores(self) -> set[int]:
         return {self.drain_core} if self.drain_core >= 0 else set()
