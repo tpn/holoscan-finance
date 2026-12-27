@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The schema and the codec's reading of it, checked against the FIX SBE reference tool.
 
-``sbe-tool`` (uk.co.real-logic:sbe-all) validates ``sbe_schema.xml`` against the SBE 1.0
+``sbe-tool`` (uk.co.real-logic:sbe-all) validates the v0 and v1 XML files against the SBE 1.0
 schema rules with warnings fatal and generates a C++ codec; a probe compiled against that
 codec prints the layout it encodes (identifiers, block lengths, every field's offset, length,
 id and null value, the enum values, the price exponent), which must equal what
@@ -50,9 +50,17 @@ int main() {
     std::printf("\"BidSize\": [%u, %u, %u, %u], ", (unsigned)E::bidSizeId(), (unsigned)E::bidSizeEncodingOffset(), (unsigned)E::bidSizeEncodingLength(), (unsigned)E::bidSizeNullValue());
     std::printf("\"OfferSize\": [%u, %u, %u, %u], ", (unsigned)E::offerSizeId(), (unsigned)E::offerSizeEncodingOffset(), (unsigned)E::offerSizeEncodingLength(), (unsigned)E::offerSizeNullValue());
     std::printf("\"LastQty\": [%u, %u, %u, %u], ", (unsigned)E::lastQtyId(), (unsigned)E::lastQtyEncodingOffset(), (unsigned)E::lastQtyEncodingLength(), (unsigned)E::lastQtyNullValue());
+#if WIRE_VERSION
+    std::printf("\"InstrumentKey\": [%u, %u, %u, %llu], ", (unsigned)E::instrumentKeyId(), (unsigned)E::instrumentKeyEncodingOffset(), (unsigned)E::instrumentKeyEncodingLength(), (unsigned long long)E::instrumentKeyNullValue());
+    std::printf("\"SecurityID\": [%u, %u, %u, %u], ", (unsigned)E::securityIDId(), (unsigned)E::securityIDEncodingOffset(), (unsigned)E::securityIDEncodingLength(), (unsigned)E::securityIDNullValue());
+#else
     std::printf("\"SecurityID\": [%u, %u, %u], ", (unsigned)E::securityIDId(), (unsigned)E::securityIDEncodingOffset(), (unsigned)E::securityIDEncodingLength());
+#endif
     std::printf("\"EntryType\": [%u, %u, %u], ", (unsigned)E::entryTypeId(), (unsigned)E::entryTypeEncodingOffset(), (unsigned)E::entryTypeEncodingLength());
     std::printf("\"SecurityTradingStatus\": [%u, %u, %u]}, ", (unsigned)E::securityTradingStatusId(), (unsigned)E::securityTradingStatusEncodingOffset(), (unsigned)E::securityTradingStatusEncodingLength());
+#if WIRE_VERSION
+    std::printf("\"keySinceVersion\": %u, ", (unsigned)E::instrumentKeySinceVersion());
+#endif
     std::printf("\"EntryType\": {\"Quote\": %u, \"Trade\": %u, \"TradingStatus\": %u}, ",
                 (unsigned)EntryType::Quote, (unsigned)EntryType::Trade, (unsigned)EntryType::TradingStatus);
     std::printf("\"SecurityTradingStatus\": {\"TradingHalt\": %u, \"ReadyToTrade\": %u, \"NULL_VALUE\": %u}}\n",
@@ -75,8 +83,8 @@ def _run(args: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(args, capture_output=True, text=True, timeout=300, check=False, **kw)
 
 
-@pytest.fixture(scope="module")
-def generated(tmp_path_factory) -> Path:
+@pytest.fixture(scope="module", params=(0, 1))
+def generated(request, tmp_path_factory) -> tuple[int, Path]:
     jar = _jar()
     if jar is None or not Path(jar).is_file():
         pytest.skip("sbe-tool jar not found (scripts/fetch_sbe_tool.sh or SBE_TOOL_JAR)")
@@ -92,23 +100,31 @@ def generated(tmp_path_factory) -> Path:
             "-Dsbe.validation.warnings.fatal=true",
             "-jar",
             jar,
-            str(sbe.SCHEMA_PATH),
+            str(sbe.SCHEMA_V1_PATH if request.param else sbe.SCHEMA_PATH),
         ]
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert (out / "holoscan_finance_sbe" / "MarketDataIncrementalRefresh.h").is_file()
-    return out
+    return request.param, out
 
 
-def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated, tmp_path):
-    probe = tmp_path / "probe.cpp"
-    probe.write_text(PROBE)
+def _compile(generated, name: str, source: str) -> Path:
+    version, out = generated
+    src, exe = out / (name + ".cpp"), out / name
+    src.write_text(source)
     build = _run(
-        ["g++", "-std=c++17", "-O0", f"-I{generated}", str(probe), "-o", str(tmp_path / "probe")]
+        ["g++", "-std=c++17", f"-DWIRE_VERSION={version}", f"-I{out}", str(src), "-o", str(exe)]
     )
     assert build.returncode == 0, build.stderr
-    tool = json.loads(_run([str(tmp_path / "probe")]).stdout)
-    s = sbe.SCHEMA
+    return exe
+
+
+def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated):
+    version, _ = generated
+    probe = _compile(generated, "probe", PROBE)
+    tool = json.loads(_run([str(probe)]).stdout)
+    s = sbe.SCHEMA_V1 if version else sbe.SCHEMA
+    assert s.version == version
     assert (tool["schemaId"], tool["version"], tool["templateId"]) == (
         s.schema_id,
         s.version,
@@ -117,7 +133,11 @@ def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated, tmp_p
     assert tool["rootBlockLength"] == s.root.size == sbe.ROOT_BLOCK_LENGTH
     assert tool["headerLength"] == s.header.size == sbe.HEADER.size
     assert tool["groupSizeLength"] == s.group_size.size == sbe.GROUP_SIZE.size
-    assert tool["entryBlockLength"] == s.entries.size == sbe.ENTRY_BLOCK_LENGTH
+    assert tool["entryBlockLength"] == s.entries.size == sbe.entry_block_length(version)
+    if version:
+        assert tool["keySinceVersion"] == 1
+        assert tool["entries"]["SecurityID"] == [48, 44, 2, 0xFFFF]
+        assert tool["entries"]["InstrumentKey"] == [5003, 48, 8, 2**64 - 1]
     assert tool["groupId"] == s.group_id
     seq = s.root["SeqNum"]
     assert tool["seqNum"] == [seq.id, seq.offset, seq.size]
@@ -138,57 +158,100 @@ def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated, tmp_p
     }
 
 
-def test_generated_codec_decodes_the_golden_bytes(generated, tmp_path):
-    """The reference codec reads the hand-transcribed golden packet as the codec does."""
-    from library.test_sbe_codec import GOLDEN
-
-    src = tmp_path / "decode.cpp"
+@pytest.fixture(scope="module")
+def decoder(generated):
     program = r"""
+#include <array>
 #include <cstdio>
-#include <cstring>
-#include <cstdint>
+#include <numeric>
+#include <vector>
 #include "holoscan_finance_sbe/MarketDataIncrementalRefresh.h"
 using namespace holoscan_finance::sbe;
-int main() {
-    static unsigned char buf[] = {GOLDEN_BYTES};
-    MessageHeader hdr(reinterpret_cast<char*>(buf), 0, sizeof buf, 0);
-    MarketDataIncrementalRefresh m(reinterpret_cast<char*>(buf), hdr.encodedLength(), sizeof buf,
-                                   hdr.blockLength(), hdr.version());
+int main(int argc, char**) {
+    static char buf[65536];
+    const size_t size = std::fread(buf, 1, sizeof buf, stdin);
+    MessageHeader hdr(buf, 0, size, 0);
+    MarketDataIncrementalRefresh m(buf, hdr.encodedLength(), size, hdr.blockLength(), hdr.version());
     if (hdr.templateId() != MarketDataIncrementalRefresh::sbeTemplateId() ||
         hdr.schemaId() != MarketDataIncrementalRefresh::sbeSchemaId()) return 2;
+    auto &e = m.noMDEntries();
+    if (argc > 1) {
+        // The application owns the universe check. Validate the whole packet before writing.
+        std::array<unsigned, 1000> books{};
+        std::vector<unsigned> ids;
+        unsigned invalid = 0;
+        while (e.hasNext()) {
+            const auto id = e.next().securityID();
+            invalid += id >= books.size();
+            ids.push_back(id);
+        }
+        if (invalid == 0) {
+            for (auto id : ids) ++books[id];
+        }
+        std::printf("%u %u %u", invalid, std::accumulate(books.begin(), books.end(), 0u), books.back());
+        return 0;
+    }
     std::printf("%llu", (unsigned long long)m.seqNum());
-    MarketDataIncrementalRefresh::NoMDEntries &e = m.noMDEntries();
     while (e.hasNext()) {
         e.next();
         std::printf(" %llu %lld %lld %lld %u %u %u %u %u %u", (unsigned long long)e.transactTime(),
                     (long long)e.bidPx().mantissa(), (long long)e.offerPx().mantissa(),
                     (long long)e.lastPx().mantissa(), e.bidSize(), e.offerSize(), e.lastQty(),
                     (unsigned)e.securityID(), (unsigned)e.entryType(), (unsigned)e.securityTradingStatus());
+#if WIRE_VERSION
+        std::printf(" %llu", (unsigned long long)e.instrumentKey());
+#endif
     }
     std::printf(" %zu\n", (size_t)m.encodedLength());
     return 0;
 }
 """
-    src.write_text(program.replace("GOLDEN_BYTES", ",".join(str(b) for b in GOLDEN)))
-    build = _run(["g++", "-std=c++17", f"-I{generated}", str(src), "-o", str(tmp_path / "decode")])
-    assert build.returncode == 0, build.stderr
-    run = _run([str(tmp_path / "decode")])
-    assert run.returncode == 0
-    fields = run.stdout.split()
-    seq, entries = sbe.parse_packet(GOLDEN)
-    e = entries[0]
-    assert fields == [
-        str(seq),
-        str(int(e["TransactTime"])),
-        str(int(e["BidPx"])),
-        str(int(e["OfferPx"])),
-        str(int(e["LastPx"])),
-        str(int(e["BidSize"])),
-        str(int(e["OfferSize"])),
-        str(int(e["LastQty"])),
-        str(int(e["SecurityID"])),
-        str(int(e["EntryType"])),
-        str(int(e["SecurityTradingStatus"])),
-        str(len(GOLDEN) - sbe.HEADER.size),
-    ]
+    return _compile(generated, "decode", program)
+
+
+def _decode(decoder, packet, *args):
+    run = subprocess.run(
+        [decoder, *args], input=packet, capture_output=True, timeout=30, check=True
+    )
+    return [int(v) for v in run.stdout.split()]
+
+
+def test_generated_codec_decodes_the_golden_bytes(generated, decoder):
+    """Both codecs consume the common fields and advance by the full acting block length."""
+    from library.test_sbe_codec import GOLDEN
+    from library.test_sbe_v1 import EXTENDED, GOLDEN_V1
+
+    version, _ = generated
+    assert sbe.GROUP_SIZE.unpack_from(EXTENDED, 20) == (64, 2)
+    for acting_version, packet in enumerate((GOLDEN, GOLDEN_V1, EXTENDED)):
+        assert sbe.HEADER.unpack_from(packet)[3] == acting_version
+        seq, entries = sbe.parse_packet(packet, wire_version=min(version, acting_version))
+        expected = [seq]
+        for e in entries:
+            expected.extend(int(e[f.name]) for f in sbe.SCHEMA.entries.fields)
+            if version:
+                expected.append(int(e["InstrumentKey"]) if acting_version else 2**64 - 1)
+        expected.append(len(packet) - sbe.HEADER.size)
+        assert _decode(decoder, packet) == expected
     assert sys.byteorder == "little"  # the probe prints the buffer's native reading
+
+
+@pytest.mark.parametrize("generated", [0], indirect=True, scope="module")
+def test_generated_v0_universe_guard(decoder, tmp_path):
+    """Generated accessors return 65535. The v0 consumer must reject it before book writes."""
+    from library.test_sbe_v1 import sparse_payloads
+
+    payloads = sparse_payloads(tmp_path)
+    assert payloads
+    for packet in payloads:
+        _, entries = sbe.parse_packet(packet)
+        assert len(entries) and (entries["SecurityID"] == 0xFFFF).all()
+        assert _decode(decoder, packet, "guard") == [len(entries), 0, 0]
+    # The last valid book accepts dual tags. A single bad final ID prevents all writes.
+    dual = bytearray(payloads[0])
+    _, entries = sbe.parse_packet(dual)
+    assert len(entries) > 1
+    entries["SecurityID"] = 999
+    assert _decode(decoder, dual, "guard") == [0, len(entries), len(entries)]
+    entries["SecurityID"][-1] = 0xFFFF
+    assert _decode(decoder, dual, "guard") == [1, 0, 0]

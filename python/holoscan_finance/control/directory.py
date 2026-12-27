@@ -65,6 +65,8 @@ class ReplayDirectory:
         current generation; a sender port seen before, or a generation more than
         ``MAX_GENERATION_AHEAD_NS`` ahead of the clock, raises ValueError."""
         d = validate_manifest(payload)
+        if d.wire_version:
+            raise ValueError("the application pipeline requires a v0 directory")
         if d.generation > time.time_ns() + MAX_GENERATION_AHEAD_NS:
             raise ValueError("generation too far ahead of the clock")
         with self.lock:

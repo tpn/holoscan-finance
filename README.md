@@ -87,7 +87,8 @@ SDK environment, add `--local` to `holoscan run`.
 Inputs use the module's [FIX Simple Binary Encoding (SBE) schema](python/holoscan_finance/marketdata/sbe_schema.xml),
 with one SBE message per UDP datagram. A replay capture needs its matching tape directory,
 which supplies the symbol manifest. Arbitrary exchange feeds and packet captures need
-adaptation to this format.
+adaptation to this format. The synthetic generator and Python host decoder also support
+[opt-in SBE v1 instrument keys and options](docs/SBE_V1_WIRE_PROFILE.md).
 
 ### Synthetic UDP replay
 

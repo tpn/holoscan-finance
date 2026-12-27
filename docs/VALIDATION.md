@@ -75,7 +75,8 @@ identical sequence-gap handling and recovery. For a larger correctness pass, use
 
 The wire format itself is checked against the FIX SBE reference tool: `sbe-tool`
 (`uk.co.real-logic:sbe-all`) validates
-[`sbe_schema.xml`](../python/holoscan_finance/marketdata/sbe_schema.xml) with warnings
+[`sbe_schema.xml`](../python/holoscan_finance/marketdata/sbe_schema.xml) and the
+[opt-in v1 schema](SBE_V1_WIRE_PROFILE.md) with warnings
 fatal and generates a C++ codec, from which a probe prints the layout (identifiers, block
 lengths, every field's offset, length, id and null value, the enum values) that must equal
 what `sbe_codec` derives from the XML, and which must decode the hand-transcribed golden

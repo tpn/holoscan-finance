@@ -56,6 +56,8 @@ class GpuSbeDecoder:
         packet is stale without a directory."""
         if directory is None:
             return [], DecodeCounts(0, len(src_port), 0)
+        if directory.wire_version:
+            raise ValueError("GPU decode requires a v0 directory")
         keep = src_port == directory.sender_port
         stale = len(keep) - int(keep.sum())
         if not keep.any():

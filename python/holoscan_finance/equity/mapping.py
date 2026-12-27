@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Equity observations mapped to SBE ``MarketDataIncrementalRefresh`` entries.
 
-One observation is one 48-octet entry of the ``NoMDEntries`` group: a quote carries
+One observation is one entry of the ``NoMDEntries`` group: a quote carries
 ``BidPx``/``OfferPx``/``BidSize``/``OfferSize``, a trade ``LastPx``/``LastQty``, a halt or
 resume only ``SecurityTradingStatus``; the other fields are null. ``EntryType`` is the
-observation kind (the ``records`` values), ``SecurityID`` the zero-based directory index,
-``TransactTime`` the event time in epoch nanoseconds and ``SecurityTradingStatus`` TradingHalt
+observation kind (the ``records`` values). In v0 (48 octets), ``SecurityID`` is the zero-based
+directory index. In v1 (56 octets) a non-null ``InstrumentKey`` takes precedence over it.
+``TransactTime`` is the event time in epoch nanoseconds and ``SecurityTradingStatus`` is TradingHalt
 for a halted observation (a halted quote keeps its prices). Missing source values are null on
 the wire and NaN after decode: nothing is coerced. See docs/METHODOLOGY.md. Dates, the
 instrument directory and the sender-session identity come from the HTTP manifest.
@@ -85,14 +86,14 @@ def _quantities(values):
     return out
 
 
-def entries_of(events, midnight_ns, unit_events=None):
+def entries_of(events, midnight_ns, unit_events=None, *, instrument_keys=None):
     """The entries of ``events`` (an ``EVENT_DTYPE`` array), one per row, vectorized: the
     ``ENTRY_DTYPE`` record the GPU encoder reproduces byte for byte.
 
     ``unit_events`` rows form one packet (all of them without it): timestamps must lie in the
     market day and be non-decreasing within a packet. Rejected: another kind, a negative,
     fractional or overflowing quantity, an infinite or out-of-range price, an instrument
-    beyond the SecurityID range."""
+    beyond the SecurityID range. Pass a uint64 key array in book order for v1."""
     ev = np.asarray(events)
     n = len(ev)
     ts = ev["timestamp_ns"].astype(np.int64)
@@ -105,12 +106,28 @@ def entries_of(events, midnight_ns, unit_events=None):
     if not _KINDS[kind].all():
         raise ValueError("unsupported source observation kind")
     symbol_id = ev["symbol_id"].astype(np.int64)
-    if (symbol_id > sbe.MAX_SECURITY_ID).any():
-        raise ValueError("source instrument exceeds the SBE SecurityID range")
+    if instrument_keys is None:
+        if (symbol_id > sbe.MAX_SECURITY_ID).any():
+            raise ValueError("source instrument exceeds the SBE SecurityID range")
+        out = np.zeros(n, _ENTRY)
+        out["SecurityID"] = symbol_id
+    else:
+        keys = np.asarray(instrument_keys)
+        if (
+            keys.dtype != np.uint64
+            or keys.ndim != 1
+            or (symbol_id < 0).any()
+            or (symbol_id >= len(keys)).any()
+        ):
+            raise ValueError("invalid sparse SBE directory or book index")
+        out = np.zeros(n, sbe.ENTRY_DTYPE_V1)
+        out["SecurityID"] = sbe.SECURITY_ID_NULL
+        out["InstrumentKey"] = keys[symbol_id]
+        if (out["InstrumentKey"] == sbe.INSTRUMENT_KEY_NULL).any():
+            raise ValueError("null InstrumentKey")
     q, t, c = kind == QUOTE, kind == TRADE, kind == CONDITION
     halted = (ev["flags"] & HALTED) != 0
-    out = np.zeros(n, _ENTRY)
-    out["TransactTime"], out["SecurityID"], out["EntryType"] = ts, symbol_id, kind
+    out["TransactTime"], out["EntryType"] = ts, kind
     out["SecurityTradingStatus"] = np.where(
         halted, sbe.TRADING_HALT, np.where(c, sbe.READY_TO_TRADE, sbe.STATUS_NULL)
     )
@@ -127,17 +144,30 @@ def entries_of(events, midnight_ns, unit_events=None):
     return out
 
 
-def pack_events(events, sequence, midnight_ns):
+def pack_events(
+    events, sequence, midnight_ns, *, instrument_keys=None, max_payload=sbe.MAX_PAYLOAD
+):
     """One packet of ``events`` carrying ``sequence`` onward; returns ``(packet, entry
     count)``, the count being the number of observations (every entry consumes one
     sequence number)."""
-    if not 1 <= len(events) <= MAX_PACKET_EVENTS:
-        raise ValueError(f"packets must contain 1..{MAX_PACKET_EVENTS} observations")
-    entries = entries_of(events, midnight_ns)
-    return sbe.pack_packet(entries, sequence), len(entries)
+    version = int(instrument_keys is not None)
+    limit = sbe.max_entries_per_datagram(version, max_payload)
+    if not 1 <= len(events) <= limit:
+        raise ValueError(f"packets must contain 1..{limit} observations")
+    entries = entries_of(events, midnight_ns, instrument_keys=instrument_keys)
+    packet = sbe.pack_packet(entries, sequence, wire_version=version, max_payload=max_payload)
+    return packet, len(entries)
 
 
-def pack_units(events, sequence, midnight_ns, unit_events=MAX_PACKET_EVENTS):
+def pack_units(
+    events,
+    sequence,
+    midnight_ns,
+    unit_events=None,
+    *,
+    instrument_keys=None,
+    max_payload=sbe.MAX_PAYLOAD,
+):
     """``pack_events`` over consecutive packets of ``unit_events`` observations, vectorized.
 
     Returns ``(data, offsets, lengths, counts)``: the packets' bytes concatenated (uint8), and
@@ -148,25 +178,27 @@ def pack_units(events, sequence, midnight_ns, unit_events=MAX_PACKET_EVENTS):
     ``synthetic_capture`` and the replay sender pack in blocks with it; ``gpu_sbe.encode_units``
     is its GPU twin.
     """
-    if not 1 <= unit_events <= MAX_PACKET_EVENTS:
-        raise ValueError(f"packets must contain 1..{MAX_PACKET_EVENTS} observations")
+    version = int(instrument_keys is not None)
+    limit = sbe.max_entries_per_datagram(version, max_payload)
+    if unit_events is None:
+        unit_events = limit
     ev = np.asarray(events)
     n = len(ev)
-    if n < 1:
-        raise ValueError(f"packets must contain 1..{MAX_PACKET_EVENTS} observations")
+    if n < 1 or not 1 <= unit_events <= limit:
+        raise ValueError(f"packets must contain 1..{limit} observations")
     if sequence < 1 or sequence + n > sbe.MAX_SEQUENCE:
         raise ValueError("invalid SBE sequence number")
-    entries = entries_of(ev, midnight_ns, unit_events)
+    entries = entries_of(ev, midnight_ns, unit_events, instrument_keys=instrument_keys)
     unit_starts = np.arange(0, n, unit_events)
     counts = np.diff(np.r_[unit_starts, n])
-    lengths = sbe.PACKET_HEADER + sbe.ENTRY_BLOCK_LENGTH * counts
+    lengths = sbe.PACKET_HEADER + entries.itemsize * counts
     offsets = np.r_[0, np.cumsum(lengths[:-1])]
     prefix = np.zeros(len(unit_starts), _PREFIX)
     prefix["blockLength"], prefix["templateId"] = sbe.ROOT_BLOCK_LENGTH, sbe.TEMPLATE_ID
-    prefix["schemaId"], prefix["version"] = sbe.SCHEMA_ID, sbe.VERSION
+    prefix["schemaId"], prefix["version"] = sbe.SCHEMA_ID, version
     prefix["SeqNum"], prefix["entryLength"], prefix["count"] = (
         sequence + unit_starts,
-        sbe.ENTRY_BLOCK_LENGTH,
+        entries.itemsize,
         counts,
     )
     data = np.empty(int(offsets[-1] + lengths[-1]), _U8)
@@ -188,11 +220,13 @@ def _qty(value):
     return np.where(value == sbe.QTY_NULL, np.nan, value.astype(np.float64))
 
 
-def decode_packet(data, recv_ns, *, generation, midnight_ns, universe):
+def decode_packet(data, recv_ns, *, generation, midnight_ns, universe, directory=None):
     """The host reference decode of one packet: ``([ReplayBatch], entry count)``, or a
     ValueError under any rejection rule (framing, exact length, entry type, trading status,
-    timestamp, instrument, ordering)."""
-    sequence, e = sbe.parse_packet(data)
+    timestamp, instrument, ordering). Pass a v1 ``directory`` to route instrument
+    keys. This host oracle rejects the entire packet on an unknown key."""
+    version = directory.wire_version if directory is not None else 0
+    sequence, e = sbe.parse_packet(data, wire_version=version)
     kind, status, t = e["EntryType"], e["SecurityTradingStatus"], e["TransactTime"]
     if not _KINDS[kind].all():
         raise ValueError("unsupported SBE entry type")
@@ -200,6 +234,21 @@ def decode_packet(data, recv_ns, *, generation, midnight_ns, universe):
     if not (known | (status == sbe.STATUS_NULL)).all() or ((kind == CONDITION) & ~known).any():
         raise ValueError("unsupported SBE trading status")
     symbol_id = e["SecurityID"]
+    if version:
+        # A present but unknown key must never fall back to a different dense book.
+        universe = directory.universe
+        by_key = directory.book_ids
+        symbol_id = np.array(
+            [
+                dense if key == sbe.INSTRUMENT_KEY_NULL else by_key.get(int(key), universe)
+                for key, dense in zip(e["InstrumentKey"], symbol_id, strict=True)
+            ],
+            np.uint32,
+        )
+        boundary = directory.reload_sequence
+        if boundary is not None and sequence < boundary:
+            if (symbol_id[: boundary - sequence] >= directory.initial_size).any():
+                raise ValueError("unknown SBE instrument before directory reload")
     midnight = np.uint64(midnight_ns)
     if (
         (t < midnight).any()
