@@ -17,7 +17,7 @@ MATCHED_KEYS = ("method", "added_bars", "expired_bars", "bars", "universe")
 
 
 def agreement(cpu, gpu):
-    same = cpu["eligible_indices"] == gpu["eligible_indices"]
+    same = np.array_equal(cpu["eligible_indices"], gpu["eligible_indices"])
     vol_ok = same and np.allclose(cpu["annual_vol"], gpu["annual_vol"], rtol=1e-8, atol=1e-10)
     cov_ok = same and np.allclose(
         cpu["covariance_probes"], gpu["covariance_probes"], rtol=1e-8, atol=1e-14

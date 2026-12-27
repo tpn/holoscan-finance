@@ -197,7 +197,8 @@ extern "C" __global__ void sbe_decode(
     const bool write = offsets != nullptr && emitted(h, keep, sender_port, i);
 #ifdef HF_ROUTING
     // Profile selection is explicit. A later aligned stride may add tail fields.
-    if (!st && (ld16(d + 6) < 1 || elen < SBE_ENTRY_BLOCK_V1)) st = 2;
+    if (!st && (ld16(d + 6) < 1 || elen < SBE_ENTRY_BLOCK_V1 ||
+                (count && (u64)seq < epoch.Start))) st = 2;
     if (write && (offsets[i] < 0 || offsets[i + 1] - offsets[i] != count ||
                   offsets[i + 1] > epoch.Capacity || !framed)) st = 3;
     u32 unknown = 0, additions = 0;
@@ -222,7 +223,8 @@ extern "C" __global__ void sbe_decode(
             bad |= id != SBE_SECURITY_ID_NULL || key == SBE_INSTRUMENT_KEY_NULL ||
                    (book == 0xffffffffu && epoch.RejectUnknown);
             unknown += book == 0xffffffffu;
-            additions += book != 0xffffffffu && book >= epoch.Before.Index.Count;
+            additions += (u64)seq + j >= epoch.Sequence && book != 0xffffffffu &&
+                         epoch.Added[book];
             // Write once. The packet vote below invalidates the entire range on error.
             if (write) sym[offsets[i] + j] = book;
 #else
@@ -458,7 +460,8 @@ class DecodedPackets:
     offsets: np.ndarray  # int64 exclusive prefix of kept events
     columns: dict  # device arrays, one entry per observation field
     unknown: int = 0  # missing non-member keys
-    additions: int = 0  # accepted observations from the new suffix
+    additions: int = 0  # observations of keys added in the latest reload
+    recycling: object = None  # bars cutover taken from the launch snapshot
 
     @property
     def total_events(self):
@@ -640,6 +643,7 @@ def decode_packets(
         _offsets(nev.astype(np.int64)),
         columns,
         *(int(row.sum()) for row in routing),
+        recycling=epoch.recycling if router is not None else None,
     )
 
 

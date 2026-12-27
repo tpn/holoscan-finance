@@ -75,6 +75,17 @@ def slide(old_times: np.ndarray, times: np.ndarray) -> tuple[int, int] | None:
 RISK_MODES = ("dense", "sparse-topk")
 
 
+def risk_lists(result):
+    """Export sparse risk vectors at a JSON boundary without changing the live result."""
+    if result is None or not isinstance(result.get("annual_vol"), np.ndarray):
+        return result
+    return dict(
+        result,
+        annual_vol=result["annual_vol"].tolist(),
+        eligible_indices=result["eligible_indices"].tolist(),
+    )
+
+
 def validate_risk(risk_mode, topk_cov):
     if risk_mode not in RISK_MODES:
         raise ValueError(f"risk_mode must be one of {RISK_MODES}")
@@ -149,6 +160,7 @@ class CovarianceEngine:
         observed_variance=None,
         book_ids=None,
         universe=None,
+        export_lists=False,
     ):
         """One immutable window; the timer includes the input copies, the statistics and the
         transfer of the compact results (GPU: synchronized before it returns), and holds
@@ -167,6 +179,8 @@ class CovarianceEngine:
 
         In sparse-topk mode, optional ``book_ids`` maps active columns to their stable
         IDs in ``universe``. The returned ``annual_vol`` covers all eligible books.
+        Sparse ``annual_vol`` and ``eligible_indices`` are host NumPy arrays unless
+        ``export_lists=True`` requests lists. Dense results always use lists.
         ``matrix`` (if requested), probes, pairs and mean correlation refer only to
         ``covariance_indices``, the highest-variance K eligible books in BookId order.
         """
@@ -189,6 +203,7 @@ class CovarianceEngine:
                 force_rebuild=force_rebuild,
                 observed_variance=observed_variance,
                 return_matrix=return_matrix,
+                export_lists=export_lists,
             )
         if book_ids is not None:
             raise ValueError("compact columns require risk_mode='sparse-topk'")

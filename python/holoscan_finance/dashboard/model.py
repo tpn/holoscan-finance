@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 
 from ..equity.mapping import PROTOCOL
+from ..marketdata.covariance import risk_lists
 from ..settings import GPU_INGEST_MODES
 
 TRANSPORT = "FIX Simple Binary Encoding 1.0 / UDP · equity replay schema"
@@ -85,6 +86,7 @@ class DashboardModel:
         """``GET /snapshot`` (including ``engine``)."""
         result = self._snapshot()
         result["universe"] = list(result["universe"])
+        result["live"] = risk_lists(result["live"])
         return result
 
     def snapshot_json(self) -> bytes:
@@ -100,7 +102,7 @@ class DashboardModel:
         cached = self._encoded.get(key)
         if cached is not None and cached[0] is value:
             return cached[1]
-        encoded = dumps(list(value) if isinstance(value, tuple) else value)
+        encoded = dumps(risk_lists(value) if key == "live" else list(value))
         self._encoded[key] = (value, encoded)
         return encoded
 
@@ -166,7 +168,7 @@ class DashboardModel:
                 mid=_number(snap.mid[indices[j]]),
                 last_trade=_number(snap.trade[indices[j]]),
                 observed_volume=_number(snap.volume[indices[j]]),
-                annual_vol=live["annual_vol"][j],
+                annual_vol=float(live["annual_vol"][j]),
                 quote_age_s=float(snap.last_event_ns - snap.quote_time[indices[j]]) / 1e9,
             )
             for j in ranking

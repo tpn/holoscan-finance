@@ -376,6 +376,30 @@ def test_snapshot_json_rejects_values_that_are_not_plain_json():
         DashboardModel(ctx).snapshot_json()
 
 
+def test_sparse_results_stay_arrays_until_snapshot_or_capture_export():
+    ctx = make_ctx("udp", "cpu")
+    reach(ctx, "after_manifest")
+    w = bars_window(ctx)
+    publish_bars(ctx, w)
+    model = DashboardModel(ctx)
+    ctx.tap.start(1, generation=w.generation, backend="cpu")
+    capture = ctx.tap.capture
+    capture.start_ns = w.recv_ns
+    risk = CovarianceEngine("cpu", risk_mode="sparse-topk", topk_cov=24)
+    result = risk.update(w.rows, w.times)
+    ctx.results.on_risk(RiskUpdate(w, result, backend="cpu"))
+    assert ctx.results.error is None
+    assert ctx.results.history[-1][1] == np.median(result["annual_vol"])
+    raw = model.snapshot()
+    encoded = json.loads(model.snapshot_json())
+    exported = capture.finish(now_ns=capture.end_ns)["single_calculations"][0]["validation"]
+    for key in ("annual_vol", "eligible_indices"):
+        assert ctx.results.live[key] is result[key]
+        assert capture.single[0]["validation"][key] is result[key]
+        expected = result[key].tolist()
+        assert raw["live"][key] == encoded["live"][key] == exported[key] == expected
+
+
 def test_a_non_finite_value_is_served_as_null_and_never_fails_the_snapshot():
     """A NaN or infinite statistic (a degenerate window), in the live result or the
     history, is null in /snapshot; every other value is unchanged."""

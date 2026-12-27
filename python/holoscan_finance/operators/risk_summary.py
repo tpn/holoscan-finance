@@ -40,7 +40,7 @@ def risk_summary(update: RiskUpdate, max_bytes: int = 480) -> str:
         "g": window.generation,
         "t": int(window.times[-1]),
         "n": result["eligible"],
-        "vol": float(np.median(vol)) if vol else None,
+        "vol": float(np.median(vol)) if len(vol) else None,
         "corr": result["mean_correlation"],
         "ms": result["milliseconds"],
         "bars": window.completed_bars,

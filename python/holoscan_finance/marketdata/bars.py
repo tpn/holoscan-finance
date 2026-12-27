@@ -18,7 +18,7 @@ from .records import CONDITION, HALTED, QUOTE, TRADE
 
 
 class ActiveBooks:
-    """An append-only BookId index for the current feed generation.
+    """An active BookId index for the current feed generation.
 
     Segment updates append each observed book once (on device in bars_scatter).
     The IDs at the last close identify the columns of every retained bar. Grow
@@ -46,6 +46,26 @@ class ActiveBooks:
 
     def current(self):
         return self.ids[: int(self.count[0])]
+
+    def retire(self, retired, rows, marks):
+        """Drop compact columns without changing any previously emitted views."""
+        xp = self.xp
+        self.flags[retired] = 0
+        ids = self.current()
+        keep = xp.flatnonzero(self.flags[ids])
+        n = len(keep)
+        if n == len(ids):
+            return
+        self.ids = xp.empty_like(self.ids)
+        self.ids[:n] = ids[keep]
+        self.count[0] = n
+        self.closed = self.ids[:n]
+        for i, buf in enumerate(self.buffers):
+            new = xp.empty_like(buf)
+            new[:, :n] = buf[:, keep]
+            new[:, n:] = xp.nan
+            self.buffers[i] = new
+            rows[i], marks[i] = new[0, :n], new[1, :n]
 
     def close(self, rows, marks):
         ids = self.current()

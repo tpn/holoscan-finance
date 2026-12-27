@@ -179,7 +179,7 @@ def oracle(rows: np.ndarray, bar_seconds: int, topk_cov=None) -> dict:
     var = np.var(rows, axis=0, ddof=1)
     eligible = np.flatnonzero(np.isfinite(var) & (var > 1e-20))
     count = len(eligible)
-    want = dict(eligible=eligible.tolist(), count=count)
+    want = dict(eligible=eligible, count=count)
     if count == 0:
         if topk_cov is not None:
             want["covariance_indices"] = []
@@ -208,12 +208,15 @@ def oracle(rows: np.ndarray, bar_seconds: int, topk_cov=None) -> dict:
 
 def matches_oracle(want: dict, result: dict) -> bool:
     """``result`` against ``oracle()`` of its window."""
-    if result["eligible_indices"] != want["eligible"] or result["eligible"] != want["count"]:
+    if (
+        not np.array_equal(result["eligible_indices"], want["eligible"])
+        or result["eligible"] != want["count"]
+    ):
         return False
     if want.get("covariance_indices") != result.get("covariance_indices"):
         return False
     if want["count"] == 0:
-        return result["annual_vol"] == [] and result["mean_correlation"] is None
+        return len(result["annual_vol"]) == 0 and result["mean_correlation"] is None
     ok = (
         np.allclose(result["annual_vol"], want["vol"], rtol=1e-8, atol=1e-10)
         and result["heatmap_indices"] == want["heat_index"]
@@ -421,6 +424,8 @@ def run_backend(backend: str, r: np.ndarray, times: np.ndarray, slides: int, arg
         wall_ms=summary(wall_inc),
         rebuild_engine_ms=summary(engine_rebuild),
     )
+    if "topk_backend" in result:
+        stats["topk_backend"] = result["topk_backend"]
     if backend == "cpu":
         stats["threads"] = result["threads"]
         stats["thread_trials_ms"] = result["cpu_thread_trials_ms"]

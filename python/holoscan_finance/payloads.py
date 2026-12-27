@@ -51,6 +51,7 @@ class BarWindow:
     device: bool = False
     book_ids: Any = None  # compact column -> stable BookId (NumPy or CuPy)
     universe: int | None = None  # directory capacity, including scheduled additions
+    directory_epoch: int = 0  # advance when an ordinal loses its prior identity
 
     # cached_property writes the instance __dict__ directly, which a frozen dataclass allows.
     @functools.cached_property

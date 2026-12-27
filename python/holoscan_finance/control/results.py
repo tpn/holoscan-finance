@@ -128,7 +128,7 @@ class ResultsStore:
         # Built before anything is published, so a malformed result publishes nothing.
         point = [
             int(w.times[-1]) // 10**9,
-            float(np.median(result["annual_vol"])) if result["annual_vol"] else None,
+            float(np.median(result["annual_vol"])) if len(result["annual_vol"]) else None,
             result["mean_correlation"],
         ]
         self.analytics_max_ms = max(self.analytics_max_ms, result.get("milliseconds") or 0.0)
@@ -194,7 +194,9 @@ class ResultsStore:
         if not ok or not matched:
             self.comparison_failure = {
                 "comparison": self.comparison.copy(),
-                "eligible_indices_same": cpu["eligible_indices"] == gpu["eligible_indices"],
+                "eligible_indices_same": np.array_equal(
+                    cpu["eligible_indices"], gpu["eligible_indices"]
+                ),
                 "heatmap_indices_same": cpu["heatmap_indices"] == gpu["heatmap_indices"],
                 "cpu": {k: cpu[k] for k in _FAILURE_KEYS},
                 "gpu": {k: gpu[k] for k in _FAILURE_KEYS},

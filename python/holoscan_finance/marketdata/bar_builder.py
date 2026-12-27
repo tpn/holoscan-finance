@@ -34,6 +34,8 @@ def host_batches_from_gpu(batch: GpuReplayBatch) -> list[ReplayBatch]:
     per packet, so the cpu backend can consume the GPU sources' batches."""
     import cupy as cp
 
+    if batch.recycling is not None:
+        raise ValueError("ordinal recycling requires GPU bars")
     n = batch.n_events
     # One copy of every column as raw bytes, split and reinterpreted on the host.
     raw = cp.asnumpy(cp.concatenate([batch.columns[name].view(cp.uint8) for name, _ in FIELDS]))
@@ -144,6 +146,7 @@ class BarBuilder:
             device=self._gpu,
             book_ids=engine.active.closed if engine.active else None,
             universe=len(self._symbols) if engine.active else None,
+            directory_epoch=engine.directory_epoch if self._gpu else 0,
         )
 
     def _arrived(self) -> None:

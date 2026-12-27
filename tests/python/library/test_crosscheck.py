@@ -160,6 +160,21 @@ def test_a_worker_that_lost_its_window_gets_the_full_window(xc):
     assert (xc.stats.crosschecks_submitted, xc.stats.crosschecks_done) == (2, 2)
 
 
+def test_recycling_sends_the_full_window_to_the_dense_comparator(xc):
+    sent = _sent_rows(xc)
+    (first,) = validated((12, 1))
+    rows = ROWS[1:13].copy()
+    rows[:-1, 0] = np.nan
+    times = first.window.times + 5_000_000_000
+    window = BarWindow(tuple(rows), times, 1, 13, 0, directory_epoch=1)
+    result = CovarianceEngine().update(rows, times)
+    xc.submit(first)
+    xc.submit(RiskUpdate(window, result, rows, "gpu", True))
+    comparisons = drain(xc, 2)
+    assert sent == [12, 12]
+    assert all(c.agreement and c.matched_work for c in comparisons)
+
+
 def test_the_worker_tunes_before_the_first_window_so_no_validated_window_waits_for_it(xc):
     """The universe reaches the idle worker as ``tune_cpu`` when its manifest arrives
     (``RiskCrossCheckOp`` calls ``prepare``), once per width and never while a window is in

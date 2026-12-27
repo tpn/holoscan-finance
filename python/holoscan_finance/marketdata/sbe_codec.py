@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""FIX Simple Binary Encoding (SBE 1.0) of the equity replay: ``sbe_schema.xml`` read into
-layouts, and the host-side framing, packing and parsing of one datagram.
+"""FIX Simple Binary Encoding (SBE 1.0) of the equity replay. Read the default
+``sbe_schema.xml`` and opt-in ``sbe_schema_v1.xml`` layouts and frame, pack or parse a datagram.
 
 Specification (public): FIX Simple Binary Encoding 1.0, https://www.fixtrading.org/standards/sbe/.
 A datagram is exactly one ``MarketDataIncrementalRefresh`` message, little-endian: the 8-octet
@@ -33,8 +33,8 @@ from pathlib import Path
 import numpy as np
 
 # Keep the default XML byte-identical for clients that generate their own v0 codecs.
-SCHEMA_PATH = Path(__file__).with_name("sbe_schema_v0.xml")
-SCHEMA_V1_PATH = Path(__file__).with_name("sbe_schema.xml")
+SCHEMA_PATH = Path(__file__).with_name("sbe_schema.xml")
+SCHEMA_V1_PATH = Path(__file__).with_name("sbe_schema_v1.xml")
 _NS = "{http://fixprotocol.io/2016/sbe}"
 # SBE primitive -> (NumPy code, octets, default null value).
 _PRIMITIVES = {
@@ -317,7 +317,8 @@ def c_defines() -> str:
         f"#define SBE_MAX_SEQUENCE {MAX_SEQUENCE}ULL",
         f"#define SBE_DAY_NS {DAY_NS}ULL",
     ]
-    lines += [f"#define SBE_E_{f.name.upper()} {f.offset}" for f in _V1_ENTRIES.fields]
+    lines += [f"#define SBE_E_{f.name.upper()} {f.offset}" for f in SCHEMA.entries.fields]
+    lines.append(f"#define SBE_E_INSTRUMENTKEY {_KEY.offset}")
     lines += [
         f"#define SBE_{name.replace('.', '_').upper()} {value}u"
         for name, value in SCHEMA.constants.items()

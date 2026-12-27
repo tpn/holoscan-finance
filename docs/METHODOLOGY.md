@@ -18,7 +18,7 @@ seed, generation arguments, file sizes and exact expected capture counts. See
 
 Sender and receivers use [FIX Simple Binary Encoding 1.0](https://www.fixtrading.org/standards/sbe/)
 (the FIX Trading Community's binary encoding) under the replay's own message schema,
-[v0 XML](../python/holoscan_finance/marketdata/sbe_schema_v0.xml) by default.
+[v0 XML](../python/holoscan_finance/marketdata/sbe_schema.xml) by default.
 See [sparse replay](sparse-v1.md) for v1. Every UDP datagram
 is exactly one `MarketDataIncrementalRefresh` message, little-endian: the 8-octet SBE
 message header (`blockLength`, `templateId` 1, `schemaId` 18502, `version`), the root block

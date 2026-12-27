@@ -12,6 +12,7 @@ before decoding.
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -44,9 +45,14 @@ class GpuSbeDecoder:
         self.gpu_device = gpu_device
         self._policy, self._layout = policy, layout
         self._directory = self._router = None
+        self._lock = threading.Lock()
 
     def prepare(self, directory: FeedDirectory | None) -> None:
         """Stage a replay's images before starting its drain, or on a new live manifest."""
+        with self._lock:
+            self._prepare(directory)
+
+    def _prepare(self, directory):
         if directory is self._directory:
             return
         router = None
@@ -60,6 +66,7 @@ class GpuSbeDecoder:
             previous = self._directory
             if (
                 self._router is not None
+                and self._router.snapshot().number == int(previous.reload_sequence is not None)
                 and directory.initial_size == previous.initial_size
                 and directory.reload_sequence == previous.reload_sequence
                 and np.array_equal(directory.instrument_keys, previous.instrument_keys)
@@ -72,16 +79,26 @@ class GpuSbeDecoder:
                     )
         self._router, self._directory = router, directory
 
+    def reload(self, sequence: int, *, retire=(), add=()) -> np.ndarray:
+        """Update the prepared v1 feed between decode calls without resetting bars."""
+        with self._lock:
+            if self._router is None:
+                raise ValueError("prepare a v1 directory before reload")
+            return self._router.reload(sequence, retire=retire, add=add)
+
     def routing(self) -> dict | None:
-        if self._router is None:
+        with self._lock:
+            router = self._router
+        if router is None:
             return None
-        epoch = self._router.snapshot()
+        epoch = router.snapshot()
         return dict(
-            layout=self._router.layout,
+            layout=router.layout,
             policy=epoch.policy,
             initial=epoch.before.count,
             final=epoch.after.count,
-            reload_sequence=self._directory.reload_sequence,
+            reload_sequence=epoch.sequence if epoch.number else None,
+            epoch=epoch.number,
             initial_bytes=epoch.before.nbytes,
             final_bytes=epoch.after.nbytes,
         )
@@ -108,10 +125,12 @@ class GpuSbeDecoder:
         import cupy as cp
 
         with cp.cuda.Device(self.gpu_device):
-            self.prepare(directory)
+            with self._lock:
+                self._prepare(directory)
+                router = self._router
             dec = decode_packets(
                 slots,
-                router=self._router,
+                router=router,
                 header=header,
                 midnight_ns=directory.midnight_ns,
                 universe=directory.universe,
@@ -131,6 +150,7 @@ class GpuSbeDecoder:
             dec.offsets[idx],
             recv_ns[idx],
             int(recv_ns[idx[-1]]),
+            dec.recycling,
         )
         return [batch], DecodeCounts(
             int(dec.wire_count[idx].sum()), stale, malformed, dec.unknown, dec.additions

@@ -139,7 +139,7 @@ _cpu_blas = None  # the worker's BLAS libraries, read once at tuning
 _cpu_limits = None  # the tuned BLAS thread limit, in force until the next tuning
 
 
-_windows: dict[str, tuple[int, np.ndarray, tuple]] = {}  # engine -> generation, times, rows
+_windows: dict[str, tuple[int | tuple[int, int], np.ndarray, tuple]] = {}
 
 
 def _window(kind: str, rows, times, generation) -> tuple:

@@ -18,6 +18,8 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
+from ..marketdata.covariance import risk_lists
+
 if TYPE_CHECKING:
     from ..equity.manifest import FeedDirectory
     from ..marketdata.gpu_bars import GpuReplayBatch
@@ -246,7 +248,9 @@ class LatencyCapture:
                 percentile_method="numpy.percentile, linear interpolation; all captured samples",
                 analytics_ms=percentiles([r["analytics_ms"] for r in single]),
                 receive_to_result_ms=percentiles([r["receive_to_result_ms"] for r in single]),
-                single_calculations=single,
+                single_calculations=[
+                    dict(row, validation=risk_lists(row["validation"])) for row in single
+                ],
             )
         matching = {(c["generation"], c["bar_ns"]) for c in cpu}
         complete = all((g["generation"], g["bar_ns"]) in matching for g in gpu)

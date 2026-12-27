@@ -21,7 +21,7 @@ publishes, so the HTTP thread never copies from the GPU.
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 
 import numpy as np
@@ -41,6 +41,7 @@ class GpuReplayBatch:
     packet_offsets: np.ndarray  # per packet: index of its first observation
     packet_recv_ns: np.ndarray  # per packet receive wall clock
     recv_wall_ns: int
+    recycling: object = None  # immutable cutover metadata, in wire sequence space
 
     @property
     def n_events(self):
@@ -258,6 +259,7 @@ class GpuQuoteBars:
         self.boundary = None
         self.first_boundary = None
         self.last_event_ns = 0
+        self.directory_epoch = 0
         self.completed_bars = 0
         self.bar_recv_ns = 0
 
@@ -310,12 +312,65 @@ class GpuQuoteBars:
         """Fused fast path for in-order batches; exact general path otherwise."""
         if not batch.n_events:
             return
+        change = batch.recycling
+        if change is not None and change.number > self.directory_epoch:
+            # apply_sequence has removed stale packets and split at gaps.
+            # Tombstones still occupy one position, even inside a packet.
+            cut = max(0, change.sequence - int(batch.sequence[0]))
+            if cut < batch.n_events:
+                if change.number != self.directory_epoch + 1:
+                    raise ValueError("missed a directory retirement")
+                if cut:
+                    self.observe(
+                        replace(
+                            batch,
+                            columns={k: v[:cut] for k, v in batch.columns.items()},
+                            recycling=None,
+                        )
+                    )
+                    batch = replace(
+                        batch,
+                        columns={k: v[cut:] for k, v in batch.columns.items()},
+                        packet_offsets=batch.packet_offsets - cut,
+                    )
+                self._recycle(batch, change)
         try:
             if self._observe_fused(batch):
                 return
         finally:
             self._flush()
         self._observe_general(batch)
+
+    def _recycle(self, batch, change):
+        """Close the old bar first, then erase retired identities before scatter."""
+        cp = self.cp
+        if self.boundary is not None:
+            # Unknowns consume sequence but must never advance event time.
+            valid = cp.flatnonzero(batch.columns["symbol_id"] < len(self.symbols))
+            if not len(valid):
+                return  # retry with the next accepted observation
+            i = int(valid[0])
+            timestamp = int(batch.columns["timestamp_ns"][i])
+            if timestamp < self.boundary:
+                raise ValueError("recycling requires a new bar at cutover")
+            packet = batch.packet_offsets.searchsorted(i, side="right") - 1
+            close = _bars_kernels(cp, self.active is not None)[2]
+            self._advance(timestamp, int(batch.packet_recv_ns[packet]), close)
+            self._flush()
+
+        retired = cp.asarray(change.retired)
+        self.d_mid[retired] = self.d_trade[retired] = self.d_previous[retired] = cp.nan
+        self.d_quote_time[retired] = self.d_volume[retired] = 0
+        # Windows already handed to a risk worker own the old views. Replace
+        # buffers on cutover instead of overwriting a published return row.
+        if self.active:
+            self.active.retire(retired, self.rows, self.marks)
+        else:
+            for history in (self.rows, self.marks):
+                for i, row in enumerate(history):
+                    history[i] = row.copy()
+                    history[i][retired] = cp.nan
+        self.directory_epoch = change.number
 
     def _flush(self):
         """Publish bars closed during this batch; they stay in GPU memory."""
@@ -336,6 +391,9 @@ class GpuQuoteBars:
             n = len(self.symbols)
             marks, returns = cp.empty(n, cp.float64), cp.empty(n, cp.float64)
             self._pending.append((marks, returns, self.boundary))
+        if not n:
+            self.completed_bars += 1
+            return
         close(
             ((n + 255) // 256,),
             (256,),
@@ -424,20 +482,7 @@ class GpuQuoteBars:
         for s in range(len(seg_ts)):
             left, right = int(splits[s]), int(splits[s + 1])
             ts0 = int(seg_ts[s])
-            if ts0 - self.boundary > (self.window_bars + 1) * self.bar_ns:
-                self._pending.clear()
-                self.rows.clear()
-                self.times.clear()
-                self.marks.clear()
-                if active:
-                    self.d_previous[active.current()] = cp.nan
-                else:
-                    self.d_previous.fill(cp.nan)
-                self.boundary = (ts0 // self.bar_ns - self.window_bars) * self.bar_ns
-            while ts0 >= self.boundary:
-                self._close_fused(close)
-                self.bar_recv_ns = int(recv[s]) if batch.n_packets > 1 else batch.recv_wall_ns
-                self.boundary += self.bar_ns
+            self._advance(ts0, int(recv[s]) if batch.n_packets > 1 else batch.recv_wall_ns, close)
             if active:
                 self._touched_count.fill(0)
                 n = min(len(self.symbols), right - left)
@@ -449,6 +494,22 @@ class GpuQuoteBars:
             apply(((n + 255) // 256,), (256,), (np.int32(n), *apply_args))
         self.d_counts[0] += len(ts)
         self.last_event_ns = last_ts
+
+    def _advance(self, ts0, recv_ns, close):
+        if ts0 - self.boundary > (self.window_bars + 1) * self.bar_ns:
+            self._pending.clear()
+            self.rows.clear()
+            self.times.clear()
+            self.marks.clear()
+            if self.active:
+                self.d_previous[self.active.current()] = self.cp.nan
+            else:
+                self.d_previous.fill(self.cp.nan)
+            self.boundary = (ts0 // self.bar_ns - self.window_bars) * self.bar_ns
+        while ts0 >= self.boundary:
+            self._close_fused(close)
+            self.bar_recv_ns = recv_ns
+            self.boundary += self.bar_ns
 
     def _observe_general(self, batch):
         cp = self.cp
@@ -601,6 +662,7 @@ def select_packets(batch, indices):
         offsets,
         batch.packet_recv_ns[indices],
         int(batch.packet_recv_ns[indices[-1]]) if len(indices) else batch.recv_wall_ns,
+        batch.recycling,
     )
 
 

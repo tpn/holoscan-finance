@@ -89,11 +89,11 @@ class RollingRisk:
         self._slot: BarWindow | None = None
         self._last_start: int | None = None
         self._engine: CovarianceEngine | None = None
-        self._generation: int | None = None
+        self._generation: tuple[int, int] | None = None
         self._pool: ProcessPoolExecutor | None = None
         self._future: Future | None = None
         self._job: tuple[BarWindow, bool, int, np.ndarray | None] | None = None
-        self._sent: tuple[int, np.ndarray] | None = None  # the worker's window: generation, times
+        self._sent: tuple[tuple[int, int], np.ndarray] | None = None
         self._tuning = workers.UniverseTuning(
             "CPU risk worker", full_window_bars, bar_seconds, cpu_threads
         )
@@ -211,12 +211,15 @@ class RollingRisk:
             book_ids=window.book_ids,
             universe=window.universe,
         )
-        if window.generation != self._generation:
+        # Recycling can change the identity behind an unchanged BookId and
+        # invalidate earlier returns in an otherwise sliding window.
+        generation = (window.generation, window.directory_epoch)
+        if generation != self._generation:
             if self.risk_mode == "dense" and engine.width != len(window.parts[0]):
                 # The first dense window of a universe allocates the workspaces: untimed.
                 update(None, window.times, **kwargs)
             engine.reset()
-            self._generation = window.generation
+            self._generation = generation
         result = update(None, window.times, **kwargs)
         if validated and rows_host is None:  # the CPU comparison's copy, after the result
             rows_host = _host(window.rows)
@@ -241,7 +244,7 @@ class RollingRisk:
     ) -> None:
         """Send the window's new bars (all of them unless it slides from the worker's last
         window), plus the host copy a validated window carries."""
-        times, generation = window.times, window.generation
+        times, generation = window.times, (window.generation, window.directory_epoch)
         new = len(times)
         # Compact columns can grow. Process workers receive a complete
         # compact window and its own index on every submission.
@@ -313,6 +316,8 @@ class RollingRisk:
                 self._gate.release()
             return None
         for key in workers.ARRAY_KEYS:
+            if self.risk_mode == "sparse-topk" and key in ("eligible_indices", "annual_vol"):
+                continue
             result[key] = result[key].tolist()
         return self._finish(window, result, rows_host, validated, started)
 

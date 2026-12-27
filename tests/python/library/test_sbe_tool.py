@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The schema and the codec's reading of it, checked against the FIX SBE reference tool.
 
-``sbe-tool`` (uk.co.real-logic:sbe-all) validates ``sbe_schema.xml`` against the SBE 1.0
-schema rules with warnings fatal and generates a C++ codec; a probe compiled against that
+``sbe-tool`` (uk.co.real-logic:sbe-all) validates ``sbe_schema.xml`` and ``sbe_schema_v1.xml``
+against SBE 1.0 rules with warnings fatal and generates a C++ codec for each. A probe against each
 codec prints the layout it encodes (identifiers, block lengths, every field's offset, length,
 id and null value, the enum values, the price exponent), which must equal what
 ``sbe_codec`` derived from the XML on its own. Runs when ``java``, ``g++`` and the jar are
@@ -52,9 +52,15 @@ int main() {
     std::printf("\"LastQty\": [%u, %u, %u, %u], ", (unsigned)E::lastQtyId(), (unsigned)E::lastQtyEncodingOffset(), (unsigned)E::lastQtyEncodingLength(), (unsigned)E::lastQtyNullValue());
     std::printf("\"SecurityID\": [%u, %u, %u], ", (unsigned)E::securityIDId(), (unsigned)E::securityIDEncodingOffset(), (unsigned)E::securityIDEncodingLength());
     std::printf("\"EntryType\": [%u, %u, %u], ", (unsigned)E::entryTypeId(), (unsigned)E::entryTypeEncodingOffset(), (unsigned)E::entryTypeEncodingLength());
-    std::printf("\"SecurityTradingStatus\": [%u, %u, %u], ", (unsigned)E::securityTradingStatusId(), (unsigned)E::securityTradingStatusEncodingOffset(), (unsigned)E::securityTradingStatusEncodingLength());
-    std::printf("\"InstrumentKey\": [%u, %u, %u, %llu]}, ", (unsigned)E::instrumentKeyId(), (unsigned)E::instrumentKeyEncodingOffset(), (unsigned)E::instrumentKeyEncodingLength(), (unsigned long long)E::instrumentKeyNullValue());
+    std::printf("\"SecurityTradingStatus\": [%u, %u, %u]", (unsigned)E::securityTradingStatusId(), (unsigned)E::securityTradingStatusEncodingOffset(), (unsigned)E::securityTradingStatusEncodingLength());
+#if SBE_V1
+    std::printf(", \"InstrumentKey\": [%u, %u, %u, %llu]", (unsigned)E::instrumentKeyId(), (unsigned)E::instrumentKeyEncodingOffset(), (unsigned)E::instrumentKeyEncodingLength(), (unsigned long long)E::instrumentKeyNullValue());
+#endif
+    std::printf("}, ");
+#if SBE_V1
+    std::printf("\"securityIDNull\": %u, ", (unsigned)E::securityIDNullValue());
     std::printf("\"keySinceVersion\": %u, ", (unsigned)E::instrumentKeySinceVersion());
+#endif
     std::printf("\"EntryType\": {\"Quote\": %u, \"Trade\": %u, \"TradingStatus\": %u}, ",
                 (unsigned)EntryType::Quote, (unsigned)EntryType::Trade, (unsigned)EntryType::TradingStatus);
     std::printf("\"SecurityTradingStatus\": {\"TradingHalt\": %u, \"ReadyToTrade\": %u, \"NULL_VALUE\": %u}}\n",
@@ -77,8 +83,8 @@ def _run(args: list[str], **kw) -> subprocess.CompletedProcess:
     return subprocess.run(args, capture_output=True, text=True, timeout=300, check=False, **kw)
 
 
-@pytest.fixture(scope="module")
-def generated(tmp_path_factory) -> Path:
+@pytest.fixture(scope="module", params=[sbe.SCHEMA_PATH, sbe.SCHEMA_V1_PATH], ids=["v0", "v1"])
+def generated(request, tmp_path_factory):
     jar = _jar()
     if jar is None or not Path(jar).is_file():
         pytest.skip("sbe-tool jar not found (scripts/fetch_sbe_tool.sh or SBE_TOOL_JAR)")
@@ -94,23 +100,22 @@ def generated(tmp_path_factory) -> Path:
             "-Dsbe.validation.warnings.fatal=true",
             "-jar",
             jar,
-            str(sbe.SCHEMA_V1_PATH),
+            str(request.param),
         ]
     )
     assert run.returncode == 0, run.stdout + run.stderr
     assert (out / "holoscan_finance_sbe" / "MarketDataIncrementalRefresh.h").is_file()
-    return out
+    schema = sbe.SCHEMA if request.param == sbe.SCHEMA_PATH else sbe.SCHEMA_V1
+    return schema, ["g++", "-std=c++17", f"-I{out}", f"-DSBE_V1={schema.version}"]
 
 
 def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated, tmp_path):
+    s, compiler = generated
     probe = tmp_path / "probe.cpp"
     probe.write_text(PROBE)
-    build = _run(
-        ["g++", "-std=c++17", "-O0", f"-I{generated}", str(probe), "-o", str(tmp_path / "probe")]
-    )
+    build = _run([*compiler, "-O0", str(probe), "-o", str(tmp_path / "probe")])
     assert build.returncode == 0, build.stderr
     tool = json.loads(_run([str(tmp_path / "probe")]).stdout)
-    s = sbe.SCHEMA_V1
     assert (tool["schemaId"], tool["version"], tool["templateId"]) == (
         s.schema_id,
         s.version,
@@ -119,10 +124,13 @@ def test_sbe_tool_validates_the_schema_and_agrees_on_the_layout(generated, tmp_p
     assert tool["rootBlockLength"] == s.root.size == sbe.ROOT_BLOCK_LENGTH
     assert tool["headerLength"] == s.header.size == sbe.HEADER.size
     assert tool["groupSizeLength"] == s.group_size.size == sbe.GROUP_SIZE.size
-    assert tool["entryBlockLength"] == s.entries.size == sbe.ENTRY_BLOCK_LENGTH_V1 == 56
-    assert tool["keySinceVersion"] == s.version == 1
-    assert tool["entries"]["InstrumentKey"] == [5003, sbe.ENTRY_BLOCK_LENGTH, 8, 2**64 - 1]
-    assert s.entries.fields[:-1] == sbe.SCHEMA.entries.fields
+    if s.version == 1:
+        assert tool["entryBlockLength"] == s.entries.size == sbe.ENTRY_BLOCK_LENGTH_V1 == 56
+        assert tool["keySinceVersion"] == 1
+        assert tool["securityIDNull"] == sbe.SECURITY_ID_NULL == 65535
+        assert tool["entries"]["InstrumentKey"] == [5003, sbe.ENTRY_BLOCK_LENGTH, 8, 2**64 - 1]
+    else:
+        assert tool["entryBlockLength"] == s.entries.size == sbe.ENTRY_BLOCK_LENGTH == 48
     assert tool["groupId"] == s.group_id
     seq = s.root["SeqNum"]
     assert tool["seqNum"] == [seq.id, seq.offset, seq.size]
@@ -149,6 +157,7 @@ def test_generated_codec_decodes_the_golden_bytes(generated, tmp_path, version):
     from library.test_sbe_codec import GOLDEN
     from library.test_sparse_sbe import GOLDEN_V1
 
+    schema, compiler = generated
     packet = GOLDEN_V1 if version else GOLDEN
     src = tmp_path / "decode.cpp"
     program = r"""
@@ -172,21 +181,23 @@ int main() {
                     (long long)e.bidPx().mantissa(), (long long)e.offerPx().mantissa(),
                     (long long)e.lastPx().mantissa(), e.bidSize(), e.offerSize(), e.lastQty(),
                     (unsigned)e.securityID(), (unsigned)e.entryType(), (unsigned)e.securityTradingStatus());
+#if SBE_V1
         std::printf(" %llu", (unsigned long long)e.instrumentKey());
+#endif
     }
     std::printf(" %zu\n", (size_t)m.encodedLength());
     return 0;
 }
 """
     src.write_text(program.replace("GOLDEN_BYTES", ",".join(str(b) for b in packet)))
-    build = _run(["g++", "-std=c++17", f"-I{generated}", str(src), "-o", str(tmp_path / "decode")])
+    build = _run([*compiler, str(src), "-o", str(tmp_path / "decode")])
     assert build.returncode == 0, build.stderr
     run = _run([str(tmp_path / "decode")])
     assert run.returncode == 0
     fields = run.stdout.split()
     seq, entries = sbe.parse_packet(packet, wire_version=version)
     e = entries[0]
-    assert fields == [
+    expected = [
         str(seq),
         str(int(e["TransactTime"])),
         str(int(e["BidPx"])),
@@ -198,7 +209,8 @@ int main() {
         str(int(e["SecurityID"])),
         str(int(e["EntryType"])),
         str(int(e["SecurityTradingStatus"])),
-        str(int(e["InstrumentKey"]) if version else sbe.INSTRUMENT_KEY_NULL),
-        str(len(packet) - sbe.HEADER.size),
     ]
+    if schema.version == 1:
+        expected.append(str(int(e["InstrumentKey"]) if version else sbe.INSTRUMENT_KEY_NULL))
+    assert fields == [*expected, str(len(packet) - sbe.HEADER.size)]
     assert sys.byteorder == "little"  # the probe prints the buffer's native reading

@@ -14,7 +14,7 @@ a Holoscan application.
 Market data → Decode → Quote bars → Rolling risk → Dashboard or benchmark report
 ```
 
-For 64-bit instrument keys, intraday strike additions and bounded pairwise risk,
+For 64-bit instrument keys, intraday BookId recycling and bounded pairwise risk,
 see [Sparse SBE replay and active-book risk](docs/sparse-v1.md).
 
 ## What you can run

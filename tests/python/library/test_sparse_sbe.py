@@ -4,7 +4,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import struct
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -40,6 +42,20 @@ def _directory(**changes):
         reload_sequence=8,
     )
     return validate_manifest({**manifest, **changes})
+
+
+def test_default_schema_is_frozen_and_v1_extends_its_layout():
+    assert sbe.SCHEMA_PATH.name == "sbe_schema.xml"
+    assert hashlib.sha256(sbe.SCHEMA_PATH.read_bytes()).hexdigest() == (
+        "664f9ea40e877e6673b11809b95bd6ed79340fd7af66899fd9ab942d142064e8"
+    )
+    assert sbe.SCHEMA_V1_PATH.name == "sbe_schema_v1.xml"
+    assert sbe.SCHEMA_V1.version == 1 and sbe.SCHEMA_V1.entries.size == 56
+    assert replace(sbe.SCHEMA_V1, version=0, entries=sbe.SCHEMA.entries) == sbe.SCHEMA
+    assert sbe.SCHEMA_V1.entries.fields[:-1] == tuple(
+        replace(field, null=65535) if field.name == "SecurityID" else field
+        for field in sbe.SCHEMA.entries.fields
+    )
 
 
 def test_golden_sparse_packet_and_extension():

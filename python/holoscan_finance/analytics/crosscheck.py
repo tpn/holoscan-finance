@@ -49,7 +49,7 @@ class CpuCrossCheck:
         self._pool: ProcessPoolExecutor | None = None
         self._future: Future | None = None
         self._running: RiskUpdate | None = None
-        self._sent: tuple[int, np.ndarray] | None = None  # the worker's window: generation, times
+        self._sent: tuple[tuple[int, int], np.ndarray] | None = None
         self._tuning = workers.UniverseTuning(
             "CPU cross-check worker", full_window_bars, bar_seconds, cpu_threads
         )
@@ -113,17 +113,18 @@ class CpuCrossCheck:
         """The validated window's new bars (all of them unless it slides from the window
         sent last) to the worker."""
         w = update.window
+        generation = (w.generation, w.directory_epoch)
         new = len(w.times)
-        if not full and self._sent is not None and self._sent[0] == w.generation:
+        if not full and self._sent is not None and self._sent[0] == generation:
             step = slide(self._sent[1], w.times)
             new = len(w.times) if step is None else step[1]
-        self._sent = (w.generation, w.times)
+        self._sent = (generation, w.times)
         try:
             self._future = self._pool.submit(
                 workers.cpu_window,
                 update.rows_host[len(w.times) - new :],
                 w.times,
-                w.generation,
+                generation,
                 self._bar_seconds,
                 self._cpu_threads,
                 self._full_window_bars,

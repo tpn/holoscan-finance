@@ -13,13 +13,15 @@ a column has an implicit missing return for it.
 
 from __future__ import annotations
 
+import ctypes as ct
 import functools
+import os
 import time
 
 import numpy as np
 
 from ._risk_kernels import CANCEL, HEATMAP, PROBES
-from .covariance import _CHANGED, _INVALID, REBUILD_EVERY, slide
+from .covariance import _CHANGED, _INVALID, REBUILD_EVERY, risk_lists, slide
 
 MAX_RETIRED_BYTES = 512 << 20
 
@@ -106,6 +108,72 @@ def _pointers(cp, parts):
     return cp.asarray([(p.data.ptr, len(p)) for p in parts], dtype=cp.int64)
 
 
+@functools.cache
+def _selector(path):
+    select = ct.CDLL(path).SelectTopK
+    ptr = ct.c_void_p
+    select.argtypes = [
+        ptr,
+        ct.POINTER(ct.c_size_t),
+        ptr,
+        ptr,
+        ptr,
+        ct.c_int,
+        ct.c_int,
+        ptr,
+        ptr,
+        ptr,
+    ]
+    select.restype = ct.c_int
+    return select
+
+
+def _cccl_positions(cp, path, obs, ids, indices, k):
+    """Return the winning positions in the eligible vector, in unspecified order."""
+    select = _selector(path)
+    indices = cp.ascontiguousarray(indices, dtype=cp.int64)
+    keys = cp.empty((k, 16), dtype=cp.uint8)
+    positions = cp.empty(k, dtype=cp.int32)
+    size = ct.c_size_t()
+    args = (
+        ct.byref(size),
+        obs.data.ptr,
+        ids.data.ptr,
+        indices.data.ptr,
+        len(indices),
+        k,
+        keys.data.ptr,
+        positions.data.ptr,
+        cp.cuda.get_current_stream().ptr,
+    )
+    status = select(None, *args)
+    if not status:
+        scratch = cp.empty(max(1, size.value), dtype=cp.uint8)
+        status = select(scratch.data.ptr, *args)
+    if status:
+        raise RuntimeError(f"CCCL DeviceTopK failed ({status})")
+    return positions
+
+
+def _select(xp, obs, ids, indices, k):
+    """Use BookId order for covariance and stable descending variance for display."""
+    library = os.environ.get("HF_TOPK_LIBRARY") if xp is not np else None
+    if library and len(indices) > k:
+        positions = _cccl_positions(xp, library, obs, ids, indices, k)
+        # MaxPairs returns the unique winning set in unspecified order. Both
+        # sorts below have only K inputs, including when the Kth score ties.
+        selected = indices[xp.sort(positions)]
+        return selected, xp.argsort(-obs[selected])[:HEATMAP], "cccl"
+    scores = -obs[indices]
+    ranks = np.argsort(scores, kind="stable") if xp is np else xp.argsort(scores)
+    if len(indices) <= k:
+        return indices, ranks[:HEATMAP], "all"
+    top = ranks[:k]
+    positions = xp.sort(top)
+    heat = xp.searchsorted(positions, top[:HEATMAP])
+    return indices[positions], heat, "numpy" if xp is np else "cupy"
+
+
 def _cpu_update(c, rows, expired):
     from scipy.linalg.blas import dgemm
 
@@ -170,6 +238,7 @@ class SparseRisk:
 
     def reset(self):
         self.ids = self.times = self.state = None
+        self.order = self.universe = None
         self.parts, self.log = (), []
         self.calls = self.retired = 0
 
@@ -260,35 +329,51 @@ class SparseRisk:
         force_rebuild,
         observed_variance,
         return_matrix,
+        export_lists,
     ):
         xp = self.xp
         started = time.perf_counter()
         n = len(times)
-        parts = tuple(xp.ascontiguousarray(xp.asarray(p, dtype=xp.float64)) for p in source)
         universe = width if universe is None else universe
+        if width > 0x7FFFFFFF or not 0 <= universe <= 2**32:
+            raise ValueError("sparse risk requires int32 columns and uint32 book ids")
+        parts = tuple(xp.ascontiguousarray(xp.asarray(p, dtype=xp.float64)) for p in source)
         step = None
         if not force_rebuild and self.times is not None and self.calls % REBUILD_EVERY:
             step = slide(self.times, times)
         if book_ids is None:
             if universe != width:
                 raise ValueError("compact columns require book_ids")
-            ids = order = xp.arange(width)
+            ids = xp.arange(width, dtype=xp.uint32)
+            order = id_snapshot = None
             if self.width != width or self.ids is not None:
                 step = None
         else:
             ids = xp.asarray(book_ids)
             if ids.shape != (width,) or ids.dtype.kind not in "iu":
                 raise ValueError("one integer book id per active column is required")
-            order = xp.argsort(ids)
-            ordered = ids[order]
-            if width and (
-                int(ordered[0]) < 0
-                or int(ordered[-1]) >= universe
-                or bool((ordered[1:] == ordered[:-1]).any())
-            ):
-                raise ValueError("book ids must be unique and inside the universe")
-            if step and (self.ids is None or not xp.array_equal(ids[: self.width], self.ids)):
+            # The caller may reuse and mutate its index. Only reuse the validated
+            # order after comparing against a private snapshot of the prefix.
+            same_prefix = (
+                self.ids is not None
+                and width >= self.width
+                and xp.array_equal(ids[: self.width], self.ids)
+            )
+            if not same_prefix:
                 step = None
+            if same_prefix and self.width == width and self.universe == universe:
+                ids, order = self.ids, self.order
+            else:
+                order = xp.argsort(ids)
+                ordered = ids[order]
+                if width and (
+                    int(ordered[0]) < 0
+                    or int(ordered[-1]) >= universe
+                    or bool((ordered[1:] == ordered[:-1]).any())
+                ):
+                    raise ValueError("book ids must be unique and inside the universe")
+                ids = ids.astype(xp.uint32, order="C", copy=True)
+            id_snapshot = ids
         if step and self.retired + sum(p.nbytes for p in self.parts[: step[0]]) > MAX_RETIRED_BYTES:
             step = None
         obs = None
@@ -315,17 +400,11 @@ class SparseRisk:
         totals, diagonal, _ = state
         var = xp.maximum((diagonal - totals**2 / n) / (n - 1), 0)
         eligible = xp.isfinite(obs) & (obs > 1e-20) & (var > 0)
-        indices = order[eligible[order]]
+        indices = xp.flatnonzero(eligible) if order is None else order[eligible[order]]
         count = len(indices)
         sd = xp.sqrt(var)
-        # Stable ties by BookId, independent of the order of GPU activation.
-        scores = -obs[indices]
-        ranks = np.argsort(scores, kind="stable") if xp is np else xp.argsort(scores)
-        top = ranks[: self.topk]
-        positions = xp.sort(top)
-        selected = indices[positions]
+        selected, heat, selector = _select(xp, obs, ids, indices, self.topk)
         k = len(selected)
-        heat = xp.searchsorted(positions, top[:HEATMAP])
         probes = xp.asarray(np.linspace(0, max(k - 1, 0), min(k, PROBES), dtype=int))
         c = self._block(log, selected)
         t = totals[selected]
@@ -339,6 +418,7 @@ class SparseRisk:
             backend="cpu" if xp is np else "gpu",
             risk_mode="sparse-topk",
             topk_cov=self.topk,
+            topk_backend=selector,
             method="rebuild" if step is None else "incremental",
             added_bars=added,
             expired_bars=expired,
@@ -346,27 +426,24 @@ class SparseRisk:
             universe=universe,
             active=width,
             eligible=count,
-            eligible_indices=host(ids[indices]),
+            eligible_indices=host(ids[indices]).astype(np.int64),
             annual_vol=host(sd[indices] * self.annualize),
             pairs=k * (k - 1) // 2,
-            covariance_indices=host(ids[selected]),
+            covariance_indices=host(ids[selected]).tolist(),
             mean_correlation=mean,
-            heatmap_indices=host(ids[selected[heat]]),
-            heatmap=host(heatmap),
-            covariance_probes=host(block),
+            heatmap_indices=host(ids[selected[heat]]).tolist(),
+            heatmap=host(heatmap).tolist(),
+            covariance_probes=host(block).tolist(),
         )
-        id_snapshot = None if book_ids is None else ids.copy()
         # The next window may arrive on a different stream, even when all
         # result arrays were empty and no D2H transfer waited on this one.
         if xp is not np:
             xp.cuda.get_current_stream().synchronize()
         self.width, self.ids, self.parts = width, id_snapshot, current
+        self.order, self.universe = order, universe
         self.times, self.state = times.copy(), state
         self.log, self.retired = log, retired
         self.calls += 1
         result["milliseconds"] = (time.perf_counter() - started) * 1000
         result["matrix"] = host(cov) if return_matrix else None
-        for key, value in result.items():
-            if isinstance(value, np.ndarray) and key != "matrix":
-                result[key] = value.tolist()
-        return result
+        return risk_lists(result) if export_lists else result

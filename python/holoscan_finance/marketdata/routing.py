@@ -1,19 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Device-resident CompactPilot directories for the optional SBE v1 decoder.
-
-The manifest reserves BookIds for all strikes. The current prefix is tradable
-immediately. Publish a larger prefix before the first batch crossing its wire
-sequence. No receiver generation or bar state changes at that boundary.
-"""
+"""Bounded BookId directories for the optional CompactPilot SBE v1 decoder."""
 
 from __future__ import annotations
 
-import ctypes as ct
 import functools
+import importlib.util
 import os
-import threading
-import weakref
+import sysconfig
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,85 +27,96 @@ def select_layout(count: int, l2_bytes: int) -> str:
 
 @functools.cache
 def _library():
-    try:
-        lib = ct.CDLL(os.environ.get("HF_ROUTER_LIBRARY", "libhf_router.so"))
-    except OSError as exc:
-        raise RuntimeError("SBE v1 needs -DFINANCE_BUILD_ROUTER=ON and HF_ROUTER_LIBRARY") from exc
-    ptr, u32, i32, u64, i64 = ct.c_void_p, ct.c_uint32, ct.c_int, ct.c_uint64, ct.c_int64
-    lib.BuildDirectory.argtypes = [ptr, u32, i32, ptr, ptr, ct.POINTER(ptr), ct.POINTER(u64)]
-    lib.ReleaseDirectory.argtypes = [ptr]
-    lib.ReleaseDirectory.restype = None
-    lib.DecodeSparse.argtypes = [
-        ptr,
-        ptr,
-        u64,
-        i32,
-        i64,
-        ptr,  # epoch, capacity and stream
-        ptr,
-        i32,
-        ptr,
-        ptr,
-        i64,
-        i32,
-        u64,
-        u32,
-        ptr,
-        ptr,  # packet batch
-    ] + [ptr] * 10  # observation columns in gpu_sbe.FIELDS order
-    return lib
+    path = os.environ.get("HF_ROUTER_LIBRARY")
+    if not path or not path.endswith(sysconfig.get_config_var("EXT_SUFFIX")):
+        raise RuntimeError(
+            "Build with -DHOLOSCAN_FINANCE_WITH_PERFECTHASH=ON and set HF_ROUTER_LIBRARY "
+            "to the hf_router extension for this Python ABI"
+        )
+    spec = importlib.util.spec_from_file_location("hf_router", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def _release(device, handle):
-    with device:
-        _library().ReleaseDirectory(handle)
+def _keys(values):
+    if isinstance(values, np.ndarray):
+        if values.dtype.kind not in "iu" or (values.dtype.kind == "i" and (values < 0).any()):
+            raise ValueError("InstrumentKey must be an unsigned integer")
+    else:
+        values = tuple(values)
+        if not all(
+            (type(k) is int or isinstance(k, np.integer)) and 0 <= int(k) < 2**64 for k in values
+        ):
+            raise ValueError("InstrumentKey must be an unsigned integer")
+    keys = np.array(values, dtype=np.uint64, copy=True, order="C")
+    if keys.ndim != 1:
+        raise ValueError("invalid directory size")
+    if np.any(keys == INSTRUMENT_KEY_NULL):
+        raise ValueError("null InstrumentKey in directory")
+    return keys
 
 
 class _Table:
-    def __init__(self, keys, layout):
+    """A complete immutable device image and its host BookId -> key mapping."""
+
+    def __init__(self, slots, layout, start):
         import cupy as cp
 
-        self.device = cp.cuda.Device()
-        self.count = len(keys)
-        self.layout = layout
+        self.device = cp.cuda.runtime.getDevice()
+        self.start = start
+        self.slots = slots
+        slots.flags.writeable = False
+        ids = np.flatnonzero(slots != INSTRUMENT_KEY_NULL).astype(np.uint32)
+        self.count = len(ids)
+        if not self.count:
+            raise ValueError("empty directory")
         index = LAYOUTS.index(layout)
         self.payload = cp.empty(self.count * (16, 12, 14)[index], cp.uint8)
-        source = cp.asarray(keys)
-        self.handle = ct.c_void_p()
-        size = ct.c_uint64()
-        status = _library().BuildDirectory(
-            source.data.ptr,
+        keys, books = cp.asarray(slots[ids]), cp.asarray(ids)
+        self.handle, size = _library().build(
+            keys.data.ptr,
+            books.data.ptr,
             self.count,
             index,
             self.payload.data.ptr,
             cp.cuda.get_current_stream().ptr,
-            ct.byref(self.handle),
-            ct.byref(size),
         )
-        if status:
-            raise RuntimeError(f"CompactPilot construction failed ({status:#x})")
-        weakref.finalize(self, _release, self.device, self.handle)
-        self.nbytes = self.payload.nbytes + size.value
+        self.nbytes = self.payload.nbytes + size
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
+class Recycling:
+    """The small part of a snapshot needed by the ordered bars consumer."""
+
+    number: int
+    sequence: int
+    retired: np.ndarray
+
+
+@dataclass(frozen=True, eq=False)
 class DirectoryEpoch:
-    """One immutable launch snapshot, including references to both table owners."""
+    """Launch snapshot. The native handle retains just the last pair of images."""
 
     before: _Table
     after: _Table
     sequence: int
     policy: str
+    number: int = 0
+    recycling: Recycling | None = None
+    added: object = None
 
     def launch(self, args, capacity):
         import cupy as cp
 
-        if self.before.device.id != cp.cuda.runtime.getDevice():
+        if self.before.device != cp.cuda.runtime.getDevice():
             raise ValueError("directory belongs to another CUDA device")
-        status = _library().DecodeSparse(
+        status = _library().decode(
             self.before.handle,
             self.after.handle,
+            self.before.start,
             self.sequence,
+            self.added.data.ptr if self.added is not None else 0,
             self.policy == "RejectPacket",
             capacity,
             cp.cuda.get_current_stream().ptr,
@@ -122,55 +127,88 @@ class DirectoryEpoch:
 
 
 class CompactPilot:
-    """One append-only, two-epoch directory on the current device."""
+    """Reload by key at an increasing wire sequence, preserving surviving BookIds.
 
-    def __init__(self, keys, *, initial_size=None, layout="auto", policy="RejectPacket"):
+    Finish each reload before decoding its crossing batch. Drain the previous
+    cutover before scheduling the next one. In-flight launches retain their own
+    snapshot. The next cutover may fall inside a packet.
+    """
+
+    def __init__(
+        self, keys, *, capacity=None, initial_size=None, layout="auto", policy="RejectPacket"
+    ):
         import cupy as cp
 
         if policy not in POLICIES:
             raise ValueError("invalid unknown-key policy")
-        if isinstance(keys, np.ndarray):
-            if keys.dtype.kind not in "iu" or (keys.dtype.kind == "i" and (keys < 0).any()):
-                raise ValueError("InstrumentKey must be an unsigned integer")
-        elif not all(
-            (type(k) is int or isinstance(k, np.integer)) and 0 <= k < 2**64 for k in keys
-        ):
-            raise ValueError("InstrumentKey must be an unsigned integer")
-        self._keys = np.array(keys, dtype=np.uint64, copy=True, order="C")
-        self._keys.flags.writeable = False
-        self.capacity = self._keys.size
-        initial = self.capacity if initial_size is None else initial_size
+        keys = _keys(keys)
+        self.capacity = len(keys) if capacity is None else capacity
+        initial = len(keys) if initial_size is None else initial_size
         if (
-            self._keys.ndim != 1
-            or type(initial) is not int
-            or not 1 <= initial <= self.capacity <= 0xFFFFFFFF
+            type(initial) is not int
+            or type(self.capacity) is not int
+            or not 1 <= initial <= len(keys) <= self.capacity <= 0xFFFFFFFF
         ):
             raise ValueError("invalid directory size")
-        if np.any(self._keys == INSTRUMENT_KEY_NULL):
-            raise ValueError("null InstrumentKey in directory")
         l2 = cp.cuda.runtime.getDeviceProperties(cp.cuda.runtime.getDevice())["l2CacheSize"]
         self.layout = select_layout(self.capacity, l2) if layout == "auto" else layout
-        first = _Table(self._keys[:initial], self.layout)
-        self._epoch = DirectoryEpoch(first, first, MAX_SEQUENCE, policy)
-        self._lock = threading.Lock()
+        slots = np.full(self.capacity, INSTRUMENT_KEY_NULL, np.uint64)
+        slots[:initial] = keys[:initial]
+        self._suffix = keys[initial:].copy()
+        first = _Table(slots, self.layout, 1)
+        self._handle = _library().create(DirectoryEpoch(first, first, MAX_SEQUENCE, policy))
 
     def snapshot(self) -> DirectoryEpoch:
-        with self._lock:
-            return self._epoch
+        return _library().snapshot(self._handle)
 
-    def reload(self, sequence: int) -> None:
-        """Publish the reserved suffix. The old image remains valid for queued packets."""
+    def reload(self, sequence: int, *, retire=(), add=()) -> np.ndarray:
+        """Retire keys and assign free BookIds to additions in input order.
+
+        With no explicit changes, publish the manifest's reserved suffix.
+        Duplicate keys, over-capacity updates and lost publication races leave
+        the published directory unchanged.
+        """
+        import cupy as cp
+
         old = self.snapshot()
-        if type(sequence) is not int or not 2 <= sequence < MAX_SEQUENCE:
+        if type(sequence) is not int or not old.after.start < sequence < MAX_SEQUENCE:
             raise ValueError("invalid cutover sequence")
-        if old.after.count == self.capacity:
-            raise ValueError("no pending additions")
-        with old.before.device:
-            second = _Table(self._keys, self.layout)
-        with self._lock:
-            if self._epoch is not old:
-                raise ValueError("directory already reloaded")
-            self._epoch = DirectoryEpoch(old.before, second, sequence, old.policy)
+        retired, added = _keys(retire), _keys(add)
+        if not len(retired) and not len(added):
+            if old.number or not len(self._suffix):
+                raise ValueError("no pending additions")
+            added = self._suffix
+        elif not old.number and len(self._suffix):
+            raise ValueError("publish the reserved suffix before explicit updates")
+        slots = old.after.slots.copy()
+        removed = np.flatnonzero(np.isin(slots, retired)).astype(np.uint32)
+        if len(removed) != len(retired):
+            raise ValueError("unknown or duplicate retirement")
+        if np.intersect1d(retired, added).size:
+            raise ValueError("a surviving key cannot be retired and added together")
+        slots[removed] = INSTRUMENT_KEY_NULL
+        free = np.flatnonzero(slots == INSTRUMENT_KEY_NULL)
+        if len(added) > len(free):
+            raise ValueError("directory capacity exceeded")
+        ids = free[: len(added)].astype(np.uint32)
+        slots[ids] = added
+        recycling = old.recycling
+        if len(removed):
+            removed.flags.writeable = False
+            number = recycling.number + 1 if recycling else 1
+            recycling = Recycling(number, sequence, removed)
+        with cp.cuda.Device(old.after.device):
+            # Pack explicit ordinals even when previous retirements left holes.
+            # Build synchronizes this stream before publication.
+            mask = cp.zeros(self.capacity, cp.uint8)
+            mask[cp.asarray(ids)] = 1
+            table = _Table(slots, self.layout, sequence)
+        new = DirectoryEpoch(
+            old.after, table, sequence, old.policy, old.number + 1, recycling, mask
+        )
+        if not _library().publish(self._handle, old, new):
+            raise ValueError("directory changed during reload")
+        return ids
 
     @classmethod
     def from_directory(cls, directory, **kwargs):

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Sparse risk on changing active columns and at the top-K boundary."""
 
+import json
+import os
 import time
 
 import numpy as np
@@ -57,7 +59,7 @@ def test_active_growth_and_changing_selection_match_dense(backend):
         assert result["universe"] == width
         assert result["eligible"] > k
         assert result["pairs"] == k * (k - 1) // 2
-        assert result["eligible_indices"] == want["eligible_indices"]
+        np.testing.assert_array_equal(result["eligible_indices"], want["eligible_indices"])
         assert result["heatmap_indices"] == want["heatmap_indices"]
         if backend == "gpu":
             for key in ("annual_vol", "heatmap"):
@@ -82,7 +84,8 @@ def test_empty_single_and_sparse_directory(backend):
             universe=1_500_000,
             force_rebuild=True,
         )
-        assert result["eligible_indices"] == ([1_499_999] if width else [])
+        np.testing.assert_array_equal(result["eligible_indices"], [1_499_999] if width else [])
+        assert isinstance(result["annual_vol"], np.ndarray)
         assert result["mean_correlation"] is None
         assert result["pairs"] == 0
         assert risk._core.state.shape == (3, width)
@@ -152,8 +155,97 @@ def test_process_cpu_tunes_only_topk_and_keeps_compact_ids():
             while (update := risk.poll()) is None:
                 assert not risk.stats.error and time.monotonic() < deadline
                 time.sleep(0.002)
-            assert update.result["eligible_indices"] == ids.tolist()
+            np.testing.assert_array_equal(update.result["eligible_indices"], ids)
+            assert isinstance(update.result["annual_vol"], np.ndarray)
             assert len(update.result["covariance_indices"]) == 24
             assert update.result["method"] == ("incremental" if start else "rebuild")
+    finally:
+        risk.stop()
+
+
+@pytest.mark.parametrize("backend", BACKENDS)
+def test_sparse_arrays_export_and_order_cache(backend):
+    risk = sparse(backend)
+    ids = np.arange(63, -1, -1)
+    rows = np.random.default_rng(314).normal(size=(20, len(ids)))
+    times = np.arange(len(rows))
+    result = risk.update(rows, times, book_ids=ids)
+    order = risk._core.order
+    exported = risk.update(rows, times, book_ids=ids.copy(), export_lists=True)
+    assert risk._core.order is order
+    json.dumps(exported, allow_nan=False)
+    for key in ("annual_vol", "eligible_indices"):
+        assert isinstance(result[key], np.ndarray)
+        assert result[key].tolist() == exported[key]
+
+    # Mutating and reusing the same object must invalidate the cache.
+    ids[:] = ids[::-1]
+    changed = risk.update(rows, times, book_ids=ids)
+    assert risk._core.order is not order
+    assert changed["method"] == "rebuild"
+    np.testing.assert_array_equal(changed["annual_vol"], result["annual_vol"][::-1])
+    with pytest.raises(ValueError, match="book ids"):
+        risk.update(rows, times, book_ids=ids, universe=63)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("selector", ["cupy", "cccl"])
+def test_topk_breaks_boundary_ties_by_unsigned_book_id(selector, monkeypatch):
+    if selector == "cupy":
+        monkeypatch.delenv("HF_TOPK_LIBRARY", raising=False)
+    elif not os.environ.get("HF_TOPK_LIBRARY"):
+        pytest.skip("requires the optional CCCL selector")
+    rng = np.random.default_rng(1226)
+    width, k = 8192, 256
+    risk = sparse("gpu", k)
+    cp = risk.xp
+    ids = rng.permutation(width).astype(np.uint32) + np.uint32(2**32 - width - 1)
+    rows = rng.normal(size=(6, width))
+    rows[:, :306] = np.arange(6)[:, None] * 100
+    rows[0, 0] = np.nan
+    rows[:, 1] = 0
+    winners = sorted(ids[2:306].tolist())[:k]
+    with cp.cuda.Stream(non_blocking=True):
+        result = risk.update(rows, np.arange(6), book_ids=ids, universe=2**32 - 1)
+    assert result["topk_backend"] == selector
+    assert result["covariance_indices"] == winners
+    assert result["heatmap_indices"] == winners[:24]
+    assert result["eligible"] == width - 2
+
+
+@pytest.mark.parametrize("executor", ["inline", "process"])
+def test_recycled_ordinal_rebuilds_rolling_risk(executor):
+    pytest.importorskip("scipy")
+    pytest.importorskip("threadpoolctl")
+    risk = RollingRisk(
+        backend="cpu",
+        executor=executor,
+        risk_mode="sparse-topk",
+        cpu_threads=1,
+        min_interval_ns=0,
+    )
+    original = np.random.default_rng(12).normal(size=(22, 32))
+    risk.start()
+    try:
+        for epoch in range(3):
+            # A receiver generation and the compact index may both stay the same.
+            rows = original[epoch : epoch + 20].copy()
+            rows[:-1, :epoch] = np.nan
+            window = BarWindow(
+                tuple(rows),
+                np.arange(epoch, epoch + 20),
+                1,
+                epoch + 20,
+                0,
+                book_ids=np.arange(32),
+                directory_epoch=epoch,
+            )
+            risk.offer(window)
+            deadline = time.monotonic() + 30
+            while (update := risk.poll()) is None:
+                assert not risk.stats.error and time.monotonic() < deadline
+                time.sleep(0.002)
+            assert update.result["method"] == "rebuild"
+            np.testing.assert_array_equal(update.result["eligible_indices"], np.arange(epoch, 32))
     finally:
         risk.stop()

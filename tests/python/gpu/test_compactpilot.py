@@ -4,6 +4,10 @@
 
 import os
 import struct
+import sys
+import sysconfig
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from types import SimpleNamespace
 
 import numpy as np
@@ -16,7 +20,13 @@ from holoscan_finance.marketdata import sbe_codec as sbe
 from holoscan_finance.marketdata.gpu_bars import GpuQuoteBars, GpuReplayBatch, apply_sequence
 from holoscan_finance.marketdata.gpu_decoder import GpuSbeDecoder
 from holoscan_finance.marketdata.gpu_sbe import SLOT_BYTES, decode_packets
-from holoscan_finance.marketdata.routing import LAYOUTS, POLICIES, CompactPilot, select_layout
+from holoscan_finance.marketdata.routing import (
+    LAYOUTS,
+    POLICIES,
+    CompactPilot,
+    _library,
+    select_layout,
+)
 
 cp = pytest.importorskip("cupy")
 pytestmark = [
@@ -109,6 +119,106 @@ def test_profile_and_bounds():
     with pytest.raises(RuntimeError, match="construction"):
         broken.reload(10)
     assert _decode(broken, [GOLDEN_V1]).status.tolist() == [0]
+
+
+def test_reserved_suffix_cannot_be_displaced_by_explicit_updates():
+    router = CompactPilot([KEY, 11, 22], initial_size=2, capacity=4)
+    original = router.snapshot()
+    for change in (dict(add=[33]), dict(retire=[11])):
+        with pytest.raises(ValueError, match="reserved suffix"):
+            router.reload(10, **change)
+        assert router.snapshot() is original
+    assert router.reload(10).tolist() == [2]
+    assert router.reload(20, retire=[11], add=[33]).tolist() == [1]
+    out = _decode(router, [_packet(19, 11, 33, 22)])
+    assert out.status.tolist() == [0]
+    np.testing.assert_array_equal(out.columns["symbol_id"].get(), [1, 1, 2])
+
+
+def test_rejected_reloads_preserve_holes_and_survivors():
+    router = CompactPilot([KEY, 11, 22, 33], capacity=5)
+    router.reload(10, retire=[33, 11])
+    epoch = router.snapshot()
+    assert epoch.after.count == 2
+    for seq, retire, add in (
+        (9, [], [44]),  # cutover must advance
+        (10, [], [44]),
+        (11, [11], []),  # already retired
+        (11, [22, 22], []),
+        (11, [22], [22]),
+        (11, [KEY, 22], []),  # empty directory
+        (11, [], [44, 55, 66, 77]),  # over capacity
+    ):
+        with pytest.raises(ValueError):
+            router.reload(seq, retire=retire, add=add)
+        assert router.snapshot() is epoch
+    for add in ([22], [44, 44]):
+        with pytest.raises(RuntimeError, match="construction"):
+            router.reload(20, add=add)
+        assert router.snapshot() is epoch
+    np.testing.assert_array_equal(router.reload(20, add=[44, 55, 66]), [1, 3, 4])
+    out = _decode(
+        router,
+        [_packet(9, KEY), _packet(10, KEY, 22), _packet(12, 11), _packet(20, 66, 22, 55, 44, KEY)],
+    )
+    # A surviving key in a packet older than both retained images also fails closed.
+    assert out.status.tolist() == [2, 0, 2, 0]
+    assert out.unknown == 1 and out.additions == 3
+    np.testing.assert_array_equal(out.columns["symbol_id"].get(), [0, 2, 4, 2, 3, 1, 0])
+
+
+def test_concurrent_publish_and_decode_keep_snapshots_alive(monkeypatch):
+    router = CompactPilot([KEY, 11, 22])
+    if sysconfig.get_config_var("Py_GIL_DISABLED"):
+        assert not sys._is_gil_enabled()
+    original = router.snapshot()
+    pinned = SimpleNamespace(capacity=router.capacity, snapshot=lambda: original)
+    device = cp.cuda.runtime.getDevice()
+    ready = Barrier(4, timeout=60)
+    publish = _library().publish
+
+    def publish_together(*args):
+        # Ensure both writers built from the same snapshot before either publishes.
+        ready.wait()
+        return publish(*args)
+
+    def writer(key):
+        with cp.cuda.Device(device), cp.cuda.Stream(non_blocking=True):
+            try:
+                ids = router.reload(10, retire=[11], add=[key])
+            except ValueError as exc:
+                assert "changed during reload" in str(exc)
+                return None
+            assert ids.tolist() == [1]
+            return key
+
+    def reader():
+        with cp.cuda.Device(device), cp.cuda.Stream(non_blocking=True):
+            ready.wait()
+            for _ in range(8):
+                out = _decode(router, [_packet(10, KEY, 22)])
+                assert out.status.tolist() == [0]
+                np.testing.assert_array_equal(out.columns["symbol_id"].get(), [0, 2])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_library(), "publish", publish_together)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            writers = [pool.submit(writer, key) for key in (33, 44)]
+            readers = [pool.submit(reader) for _ in range(2)]
+            results = [future.result() for future in writers]
+            for future in readers:
+                future.result()
+    assert results.count(None) == 1
+    winner = next(key for key in results if key is not None)
+    loser = 44 if winner == 33 else 33
+    assert router.snapshot().number == 1
+    out = _decode(router, [_packet(10, winner), _packet(11, loser)])
+    assert out.status.tolist() == [0, 2] and out.additions == 1
+    router.reload(20, retire=[winner], add=[55])
+    # Epoch zero has left the router. Its pinned snapshot still owns the native table.
+    out = _decode(pinned, [_packet(1, 11, KEY, 22)])
+    assert out.status.tolist() == [0]
+    np.testing.assert_array_equal(out.columns["symbol_id"].get(), [1, 0, 2])
 
 
 def test_replay_reuses_only_an_identical_mapping_and_schedule():
