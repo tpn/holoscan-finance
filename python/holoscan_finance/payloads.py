@@ -49,6 +49,9 @@ class BarWindow:
     completed_bars: int
     recv_ns: int  # receive stamp of the packet that closed the newest bar
     device: bool = False
+    book_ids: Any = None  # compact column -> stable BookId (NumPy or CuPy)
+    universe: int | None = None  # full directory width
+    root_ids: np.ndarray | None = None  # per-BookId underlying, shared for one generation
 
     # cached_property writes the instance __dict__ directly, which a frozen dataclass allows.
     @functools.cached_property

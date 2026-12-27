@@ -39,7 +39,7 @@ from concurrent.futures import wait as futures_wait
 import numpy as np
 
 from ..ingest.affinity import pin_worker
-from ..marketdata.covariance import CovarianceEngine, gpu_name, slide
+from ..marketdata.covariance import CovarianceEngine, gpu_name, slide, validate_risk
 
 __all__ = [
     "ARRAY_KEYS",
@@ -289,8 +289,34 @@ class UniverseTuning:
         return True
 
 
+def _reuse(engine, previous, generation, risk_mode, topk_cov, per_root_k, topk_backend):
+    # Underlying labels are fixed for one directory generation.
+    return (
+        engine is not None
+        and (risk_mode != "per-root-topk" or generation == previous)
+        and engine.risk_mode == risk_mode
+        and engine.topk_cov == topk_cov
+        and engine.per_root_k == per_root_k
+        and engine.topk_backend == topk_backend
+    )
+
+
 def cpu_window(
-    rows, times, generation, bar_seconds, threads=0, full_window_bars=60, *, arrays=False
+    rows,
+    times,
+    generation,
+    bar_seconds,
+    threads=0,
+    full_window_bars=60,
+    *,
+    arrays=False,
+    risk_mode="dense",
+    topk_cov=256,
+    per_root_k=8,
+    topk_backend="auto",
+    root_ids=None,
+    book_ids=None,
+    universe=None,
 ):
     """Spawned worker with persistent incremental state and a tuned BLAS thread count.
     ``rows``: the window, or only its new bars (see the module docstring);
@@ -299,18 +325,32 @@ def cpu_window(
     ``tune_cpu`` did not tune for is tuned here first (``cpu_tunings`` counts them)."""
     global _cpu_engine, _cpu_generation
 
+    validate_risk(risk_mode, topk_cov, per_root_k, topk_backend)
     parts = _window("cpu", rows, times, generation)
     width = len(parts[0])
-    if _cpu_threads is None or (not threads and _cpu_tuned_width != width):
-        _tune(width, full_window_bars, bar_seconds, threads)
-    if _cpu_engine is None:
-        _cpu_engine = CovarianceEngine(bar_seconds=bar_seconds, window_bars=full_window_bars)
+    tune_width = min(universe or width or 1, topk_cov) if risk_mode != "dense" else width
+    if _cpu_threads is None or (not threads and _cpu_tuned_width != tune_width):
+        _tune(tune_width, full_window_bars, bar_seconds, threads)
+    if not _reuse(
+        _cpu_engine, _cpu_generation, generation, risk_mode, topk_cov, per_root_k, topk_backend
+    ):
+        _cpu_engine = CovarianceEngine(
+            bar_seconds=bar_seconds,
+            window_bars=full_window_bars,
+            risk_mode=risk_mode,
+            topk_cov=topk_cov,
+            per_root_k=per_root_k,
+            topk_backend=topk_backend,
+            root_ids=root_ids,
+        )
     if generation != _cpu_generation:
-        if _cpu_engine.width != width:
+        if risk_mode == "dense" and _cpu_engine.width != width:
             _cpu_engine.update(None, times, parts=parts)  # allocates the workspaces: untimed
         _cpu_engine.reset()
         _cpu_generation = generation
-    result = _arrays(_cpu_engine.update(None, times, parts=parts), arrays)
+    result = _arrays(
+        _cpu_engine.update(None, times, parts=parts, book_ids=book_ids, universe=universe), arrays
+    )
     result["threads"] = _cpu_threads
     result["cpu_thread_trials_ms"] = _cpu_thread_trials
     result["cpu_tuned_bars"] = _cpu_tuned_bars
@@ -341,23 +381,51 @@ _gpu_engine = None
 _gpu_generation = None
 
 
-def gpu_window(rows, times, generation, bar_seconds, device=0, window_bars=None, *, arrays=False):
+def gpu_window(
+    rows,
+    times,
+    generation,
+    bar_seconds,
+    device=0,
+    window_bars=None,
+    *,
+    arrays=False,
+    risk_mode="dense",
+    topk_cov=256,
+    per_root_k=8,
+    topk_backend="auto",
+    root_ids=None,
+    book_ids=None,
+    universe=None,
+):
     """Persistent CUDA worker, isolated from the network decoder's Python GIL. One engine
     per process, reset on a new generation; the first window of a universe allocates the
     workspaces (for ``window_bars``-bar windows) and the CUDA graphs, and runs once untimed.
     ``rows`` and ``arrays`` as for ``cpu_window``."""
     global _gpu_engine, _gpu_generation
     parts = _window("gpu", rows, times, generation)
-    if _gpu_engine is None:
+    if not _reuse(
+        _gpu_engine, _gpu_generation, generation, risk_mode, topk_cov, per_root_k, topk_backend
+    ):
         _gpu_engine = CovarianceEngine(
-            "gpu", bar_seconds=bar_seconds, gpu_device=device, window_bars=window_bars
+            "gpu",
+            risk_mode=risk_mode,
+            topk_cov=topk_cov,
+            per_root_k=per_root_k,
+            topk_backend=topk_backend,
+            root_ids=root_ids,
+            bar_seconds=bar_seconds,
+            gpu_device=device,
+            window_bars=window_bars,
         )
     if generation != _gpu_generation:
-        if _gpu_engine.width != len(parts[0]):
+        if risk_mode == "dense" and _gpu_engine.width != len(parts[0]):
             _gpu_engine.update(None, times, parts=parts)
         _gpu_engine.reset()
         _gpu_generation = generation
-    result = _arrays(_gpu_engine.update(None, times, parts=parts), arrays)
+    result = _arrays(
+        _gpu_engine.update(None, times, parts=parts, book_ids=book_ids, universe=universe), arrays
+    )
     result["gpu_name"] = gpu_name(_gpu_engine.xp, device)
     result["finished_wall_ns"] = time.time_ns()
     return result

@@ -72,6 +72,35 @@ def slide(old_times: np.ndarray, times: np.ndarray) -> tuple[int, int] | None:
     return expired, len(times) - shared
 
 
+RISK_MODES = ("dense", "sparse-topk", "per-root-topk")
+TOPK_BACKENDS = ("auto", "cupy", "cccl", "coop")
+
+
+def symbol_roots(symbols):
+    """Group OCC option series by their padded six-character underlying."""
+    labels = {}
+
+    def label(name):
+        if len(name) == 21 and name[12] in "CP" and name[6:12].isdigit() and name[13:].isdigit():
+            name = name[:6].rstrip()
+        return labels.setdefault(name, len(labels))
+
+    return np.fromiter(map(label, symbols), dtype=np.int32, count=len(symbols))
+
+
+def validate_risk(risk_mode, topk_cov, per_root_k=8, topk_backend="auto"):
+    if risk_mode not in RISK_MODES:
+        raise ValueError(f"risk_mode must be one of {RISK_MODES}")
+    if topk_backend not in TOPK_BACKENDS:
+        raise ValueError(f"topk_backend must be one of {TOPK_BACKENDS}")
+    if topk_backend == "coop" and risk_mode != "per-root-topk":
+        raise ValueError("coop requires per-root-topk")
+    if type(per_root_k) is not int or not 1 <= per_root_k <= 32:
+        raise ValueError("per_root_k must be an integer in 1..32")
+    if not isinstance(topk_cov, int) or not 24 <= topk_cov <= 2048:
+        raise ValueError("topk_cov must be an integer in 24..2048")
+
+
 class CovarianceEngine:
     """Incremental window statistics; ``update`` returns one result dict per window.
 
@@ -82,7 +111,22 @@ class CovarianceEngine:
     every growth window after it (a longer window grows them, keeping the statistics).
     """
 
-    def __init__(self, backend="cpu", *, bar_seconds=5, gpu_device=0, window_bars=None):
+    def __init__(
+        self,
+        backend="cpu",
+        *,
+        bar_seconds=5,
+        gpu_device=0,
+        window_bars=None,
+        risk_mode="dense",
+        topk_cov=256,
+        per_root_k=8,
+        topk_backend="auto",
+        root_ids=None,
+    ):
+        validate_risk(risk_mode, topk_cov, per_root_k, topk_backend)
+        self.per_root_k, self.topk_backend = per_root_k, topk_backend
+        self.risk_mode, self.topk_cov = risk_mode, topk_cov
         if backend not in ("cpu", "gpu"):
             raise ValueError("backend must be cpu or gpu")
         self.backend, self.bar_seconds, self.gpu_device = backend, bar_seconds, gpu_device
@@ -94,6 +138,18 @@ class CovarianceEngine:
 
             cp.cuda.Device(gpu_device).use()
             self.xp = cp
+        if risk_mode != "dense":
+            from .sparse_risk import SparseRisk
+
+            self._core = SparseRisk(
+                self.xp,
+                self.annualize,
+                topk_cov,
+                topk_backend,
+                per_root_k if risk_mode == "per-root-topk" else None,
+                root_ids,
+            )
+        elif backend == "gpu":
             self._core = _GpuCore(cp, gpu_device, self.annualize)
         else:
             self._core = _CpuCore(self.annualize)
@@ -109,6 +165,8 @@ class CovarianceEngine:
         """Forget the window and the statistics: the next update rebuilds."""
         self.times = self.parts = None
         self.calls = 0
+        if self.risk_mode != "dense":
+            self._core.reset()
 
     def update(
         self,
@@ -119,6 +177,8 @@ class CovarianceEngine:
         force_rebuild=False,
         return_matrix=False,
         observed_variance=None,
+        book_ids=None,
+        universe=None,
     ):
         """One immutable window; the timer includes the input copies, the statistics and the
         transfer of the compact results (GPU: synchronized before it returns), and holds
@@ -134,6 +194,14 @@ class CovarianceEngine:
         caller's current stream. ``observed_variance`` optionally supplies the
         per-instrument sample variance used for eligibility and display order, so a
         separately computed CPU comparison uses identical coordinates.
+
+        In either sparse mode, optional ``book_ids`` maps active columns to their stable
+        IDs in ``universe``. The returned ``annual_vol`` covers all eligible books.
+        ``matrix`` (if requested), probes, pairs and mean correlation refer only to
+        ``covariance_indices``, the highest-variance K eligible books in BookId order.
+        In per-root mode each root first contributes at most ``per_root_k`` names.
+        Pass ``root_ids`` indexed by BookId at construction for arbitrary roots.
+        Without labels, consecutive groups of 1,020 BookIds form synthetic roots.
         """
         times = np.asarray(times, dtype=np.int64)
         n = len(times)
@@ -145,6 +213,20 @@ class CovarianceEngine:
             raise ValueError(_INVALID)
         _hold_collector()
         try:
+            if self.risk_mode != "dense":
+                return self._core.update(
+                    source,
+                    times,
+                    width,
+                    is_parts=parts is not None,
+                    book_ids=book_ids,
+                    universe=universe,
+                    force_rebuild=force_rebuild,
+                    observed_variance=observed_variance,
+                    return_matrix=return_matrix,
+                )
+            if book_ids is not None:
+                raise ValueError("compact columns require a sparse risk mode")
             started = time.perf_counter()
             out, rebuild, expired, added = self._window(
                 source, parts, times, n, width, force_rebuild, observed_variance

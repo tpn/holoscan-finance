@@ -55,6 +55,33 @@ def _new_parts(window: BarWindow, newest: dict[int, int]) -> range | list[int]:
     return [i for i, t in enumerate(window.times) if t > seen]
 
 
+def _book_rows(window: BarWindow, indices: Iterable[int]) -> Iterable[np.ndarray]:
+    """Compare by BookId even when two lanes activate books in different orders.
+
+    Only the post-run checker expands compact rows, one bar at a time.
+    """
+    ids = None if window.book_ids is None else to_host(window.book_ids)
+    if ids is not None and (
+        window.universe is None
+        or ids.ndim != 1
+        or ids.dtype.kind not in "iu"
+        or np.any(ids < 0)
+        or np.any(ids >= window.universe)
+        or len(np.unique(ids)) != len(ids)
+    ):
+        raise ValueError("invalid compact bar index")
+    for i in indices:
+        row = to_host(window.parts[i])
+        if ids is None:
+            yield row
+        else:
+            if ids.shape != row.shape:
+                raise ValueError("compact bar width does not match its index")
+            expanded = np.full(window.universe, np.nan)
+            expanded[ids] = row
+            yield expanded
+
+
 class _ReturnsDiff:
     """Accumulated return comparisons of bar pairs."""
 
@@ -130,8 +157,9 @@ class BarsChecker:
             if not np.array_equal(w.times, twin.times):
                 diff.times_equal = False
                 continue
-            for i in _new_parts(w, newest):
-                diff.add(to_host(w.parts[i]), to_host(twin.parts[i]))
+            new = _new_parts(w, newest)
+            for a, b in zip(_book_rows(w, new), _book_rows(twin, new), strict=True):
+                diff.add(a, b)
         return dict(
             windows_left=len(left),
             windows_right=len(right),
@@ -161,8 +189,9 @@ class BarsChecker:
             ):
                 diff.times_equal = False
                 continue
-            for i in _new_parts(w, newest):
-                diff.add(to_host(w.parts[i]), returns[first + i])
+            new = _new_parts(w, newest)
+            for i, row in zip(new, _book_rows(w, new), strict=True):
+                diff.add(row, returns[first + i])
         return dict(closed_bars_compared=diff.bars, **diff.result())
 
 

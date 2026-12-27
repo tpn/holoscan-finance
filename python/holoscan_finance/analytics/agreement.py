@@ -17,14 +17,16 @@ MATCHED_KEYS = ("method", "added_bars", "expired_bars", "bars", "universe")
 
 
 def agreement(cpu, gpu):
-    same = cpu["eligible_indices"] == gpu["eligible_indices"]
+    same = np.array_equal(cpu["eligible_indices"], gpu["eligible_indices"]) and np.array_equal(
+        cpu.get("covariance_indices"), gpu.get("covariance_indices")
+    )
     vol_ok = same and np.allclose(cpu["annual_vol"], gpu["annual_vol"], rtol=1e-8, atol=1e-10)
     cov_ok = same and np.allclose(
         cpu["covariance_probes"], gpu["covariance_probes"], rtol=1e-8, atol=1e-14
     )
     corr_ok = (
         same
-        and cpu["heatmap_indices"] == gpu["heatmap_indices"]
+        and np.array_equal(cpu["heatmap_indices"], gpu["heatmap_indices"])
         and np.allclose(cpu["heatmap"], gpu["heatmap"], rtol=1e-8, atol=1e-8)
     )
     return bool(vol_ok and cov_ok and corr_ok)

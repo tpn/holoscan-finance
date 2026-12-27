@@ -118,6 +118,7 @@ class EquityContext:
             directory=directory,
             tap=tap,
             gate=gate,
+            keep_history=args.risk_mode == "dense" or bool(args.port),
         )
         stall_monitor = StallMonitor(ingest)
         fullday = FullDayController(
@@ -231,6 +232,7 @@ class EquityContext:
             },
             "risk": {
                 "analyzed": risk.analyzed,
+                **results.sparse_stats(),
                 "windows_received": risk.windows_received,
                 "windows_superseded": risk.windows_superseded,
                 "gate_waits": risk.gate_waits,

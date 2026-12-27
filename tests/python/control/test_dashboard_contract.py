@@ -610,7 +610,11 @@ def test_the_placeholder_does_not_put_the_thread_tuning_in_the_first_comparison(
 PAGE_VARIABLES = {
     "s": TOP | {"observations", "prices", "rolling_timing"},
     "n": NETWORK,
-    "l": ENGINE_OUTPUT | PUBLISHED | GPU_EXTRA | CPU_EXTRA,
+    "l": ENGINE_OUTPUT
+    | PUBLISHED
+    | GPU_EXTRA
+    | CPU_EXTRA
+    | {"risk_mode", "per_root_k", "covariance_indices", "topk_backend", "active"},
     "c": COMPARISON,
     "r": ROLLING_TIMING,
     "p": PROFILE,
@@ -677,3 +681,41 @@ def test_snapshot_imports_no_cupy(monkeypatch):
     monkeypatch.setitem(sys.modules, "cupy", None)  # any `import cupy` now raises
     s = DashboardModel(ctx).snapshot()
     assert s["live"] is not None and "prices" in s
+
+
+@pytest.mark.parametrize("mode", ["sparse-topk", "per-root-topk"])
+def test_sparse_snapshots_and_captures_are_bounded(mode):
+    ctx = make_ctx("udp", "cpu")
+    ctx.args.risk_mode = mode
+    reach(ctx, "after_manifest")
+    model = DashboardModel(ctx)
+    assert model.snapshot()["universe"] == {}
+    w = bars_window(ctx)
+    publish_bars(ctx, w)
+    result = CovarianceEngine(
+        risk_mode=mode,
+        topk_cov=24,
+        root_ids=np.arange(len(SYMBOLS)) // 2 if mode == "per-root-topk" else None,
+    ).update(w.rows, w.times)
+    ctx.results.on_risk(RiskUpdate(w, result, backend="cpu"))
+    assert not ctx.results.error
+    for key in ("eligible_indices", "annual_vol"):
+        assert ctx.results.live[key] is result[key]
+        assert isinstance(result[key], np.ndarray) and len(result[key]) == len(SYMBOLS)
+    snapshot = json.loads(model.snapshot_json())
+    live = snapshot["live"]
+    assert live == model.snapshot()["live"]
+    assert live["eligible"] == len(SYMBOLS)
+    ids = live["eligible_indices"]
+    assert len(ids) == 24 and ids == live["covariance_indices"]
+    assert snapshot["universe"] == {str(i): SYMBOLS[i] for i in ids}
+    assert snapshot["history"][-1][1] == np.median(result["annual_vol"])
+    np.testing.assert_array_equal(live["annual_vol"], result["annual_vol"][ids])
+    assert len(snapshot["prices"]) == 24
+    assert len(live["heatmap"]) == len(live["heatmap"][0]) == 24
+    ctx.tap.start(1, w.generation, "cpu")
+    capture = ctx.tap.capture
+    capture.record_single(dict(times=w.times, rows=w.rows, recv_ns=capture.start_ns), live, result)
+    report = json.loads(json.dumps(capture.finish(now_ns=capture.end_ns)))
+    validation = report["single_calculations"][0]["validation"]
+    assert validation["eligible_indices"] == ids and validation["annual_vol"] == live["annual_vol"]

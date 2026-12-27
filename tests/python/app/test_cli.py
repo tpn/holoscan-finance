@@ -205,3 +205,15 @@ def test_shared_flag_groups_build_a_parser_of_their_own() -> None:
         "x",
     )
     assert args.bar_seconds == 5 and args.max_spread_bps == 100.0
+
+
+def test_sparse_risk_modes_and_limits(capsys):
+    args = equity_args("--risk-mode", "sparse-topk")
+    assert (args.analytics_backend, args.topk_cov, args.topk_backend) == ("gpu", 256, "auto")
+    assert equity_args("--risk-mode", "per-root-topk").per_root_k == 8
+    assert equity_args("--risk-mode", "per-root-topk", "--per-root-k", "32").per_root_k == 32
+    for n in ("0", "33"):
+        assert "1..32" in usage_error(capsys, "--risk-mode", "per-root-topk", "--per-root-k", n)
+    assert "compare" in usage_error(
+        capsys, "--risk-mode", "sparse-topk", "--analytics-backend", "compare"
+    )

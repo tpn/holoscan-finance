@@ -76,6 +76,7 @@ class ResultsStore:
         directory: ReplayDirectory,
         tap: CaptureTap,
         gate: CrossCheckGate | None = None,
+        keep_history: bool = True,
     ) -> None:
         self.backend, self.interval_s, self.settings = backend, interval_s, settings
         self.directory, self.tap, self.gate = directory, tap, gate
@@ -85,6 +86,7 @@ class ResultsStore:
         self.received_risk = self.received_comparisons = 0
         self.analytics_max_ms = 0.0
         self.history = deque(maxlen=300)
+        self._keep_history = keep_history
         self.timings = deque(maxlen=120)
         self.latencies_ms = deque(maxlen=100_000)
         self.disabled = False
@@ -126,17 +128,27 @@ class ResultsStore:
             receive_to_result_ms=(now - w.recv_ns) / 1e6,
         )
         # Built before anything is published, so a malformed result publishes nothing.
-        point = [
-            int(w.times[-1]) // 10**9,
-            float(np.median(result["annual_vol"])) if result["annual_vol"] else None,
-            result["mean_correlation"],
-        ]
+        if self._keep_history:
+            vol = result["annual_vol"]
+            point = [
+                int(w.times[-1]) // 10**9,
+                float(np.median(vol)) if len(vol) else None,
+                result["mean_correlation"],
+            ]
         self.analytics_max_ms = max(self.analytics_max_ms, result.get("milliseconds") or 0.0)
         self.live = result
-        self.history.append(point)
+        if self._keep_history:
+            self.history.append(point)
         self.published += 1
         self.latencies_ms.append(result["receive_to_result_ms"])
         return result
+
+    def sparse_stats(self) -> dict:
+        """Scalar report fields from the most recent sparse window."""
+        live = self.live
+        if not live or "covariance_indices" not in live:
+            return {}
+        return {k: live[k] for k in ("risk_mode", "topk_backend", "active", "eligible", "pairs")}
 
     def on_comparison(self, cmp: RiskComparison) -> None:
         """Publish a CPU/GPU comparison, then release the gate; never raises."""
@@ -251,4 +263,6 @@ def _work(update: RiskUpdate, *, rows: bool = False) -> dict:
     work = dict(times=w.times, generation=w.generation, recv_ns=w.recv_ns)
     if rows:
         work["rows"] = update.rows_host if update.rows_host is not None else w.rows
+        if w.book_ids is not None:
+            work["book_ids"] = w.book_ids.get() if w.device else w.book_ids
     return work

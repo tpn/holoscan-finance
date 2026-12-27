@@ -80,6 +80,10 @@ generation (seek, loop, restart) resets history, and older queued work is reject
 
 ## Statistics
 
+The default is `--risk-mode dense`. For volatility across eligible books with
+bounded covariance, see [sparse rolling risk](sparse-risk.md) and the
+`sparse-topk` and `per-root-topk` modes.
+
 The rolling window holds up to 60 returns; 20 are required before estimating. Only
 instruments with finite returns across the whole window and sample variance above
 1e-20 enter the matrix; missing returns are excluded, not treated as zero. Eligibility

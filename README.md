@@ -134,6 +134,10 @@ The [methodology](docs/METHODOLOGY.md) explains the synthetic data and calculati
 Data generation and UDP sending run on the CPU without Holoscan; GPU validation and
 benchmark tools require their respective GPU and SDK dependencies.
 
+The default is `--risk-mode dense`. For volatility across eligible books with
+bounded covariance, see [sparse rolling risk](docs/sparse-risk.md) and the
+`sparse-topk` and `per-root-topk` modes.
+
 ## Use the operators in your application
 
 From the repository root, install the module into your application's Holoscan SDK 5.0

@@ -82,7 +82,9 @@ def bench_parser() -> argparse.ArgumentParser:
         help="also build CPU bars from the same decoded stream and compare every window, then "
         "compare every closed bar with a host decode of the capture",
     )
-    g.add_argument("--risk", choices=("none", "gpu"), default="none", help="add the GPU risk lane")
+    g.add_argument(
+        "--risk", choices=("none", "gpu"), help="GPU risk lane, enabled by default for sparse modes"
+    )
     g.add_argument(
         "--interval", type=float, default=d.interval_s, help="minimum seconds between risk runs"
     )
@@ -115,6 +117,8 @@ def normalize_bench(args: argparse.Namespace) -> argparse.Namespace:
         if not args.plan_only:
             usage_error(f"--{flag} is required")
         setattr(args, flag, "none")  # the source's setup() needs a path; start() never runs
+    if args.risk is None:
+        args.risk = "none" if args.risk_mode == "dense" else "gpu"
     if args.loops < 1:
         usage_error("--loops must be at least 1: the bench is a finite run")
     if args.check and args.loops != 1:
@@ -182,6 +186,7 @@ class BenchContext:
                 settings=settings,
                 directory=directory,
                 tap=tap,
+                keep_history=args.risk_mode == "dense",
             )
         checker = BarsChecker()
         drained = DrainedCondition(
@@ -295,6 +300,7 @@ class BenchContext:
         latency = percentiles(list(self.results.latencies_ms))
         return {
             "analyzed": r.analyzed,
+            **self.results.sparse_stats(),
             "windows_superseded": r.windows_superseded,
             "late_activations": r.late_activations,
             "receive_to_result_ms": {k: latency[k] for k in ("p50", "p99", "max")},

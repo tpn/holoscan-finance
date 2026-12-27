@@ -102,6 +102,10 @@ ConnectX NIC, root and hugepages. They run only through
 `--shm-size=4g`), never through `holoscan run`, which starts an image without DAQIRI and
 always adds `--ipc=host`.
 
+The default is `--risk-mode dense`. For volatility across eligible books with
+bounded covariance, see [sparse rolling risk](../../docs/sparse-risk.md) and the
+`sparse-topk` and `per-root-topk` modes.
+
 ## Finite runs and exit codes
 
 `--port 0` runs headless. With `--ingest replay --exit-when-drained` (and a finite

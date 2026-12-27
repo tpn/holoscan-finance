@@ -16,13 +16,19 @@ import argparse
 import dataclasses
 
 from ..ingest.affinity import CpuSets, parse_cpu_list
+from ..marketdata.covariance import RISK_MODES, TOPK_BACKENDS, validate_risk
 from ..settings import GPU_INGEST_MODES, INGEST_MODES, BarSettings, IngestDefaults
 from .runner import usage_error
 
 
 def add_bar_flags(p: argparse.ArgumentParser) -> None:
-    """The five quote-bar settings (defaults from ``BarSettings``)."""
+    """The quote-bar settings and rolling-risk controls."""
     d = BarSettings()
+    g = p.add_argument_group("rolling risk")
+    g.add_argument("--risk-mode", choices=RISK_MODES, default="dense")
+    g.add_argument("--topk-cov", type=int, default=256, help="sparse covariance width, 24..2048")
+    g.add_argument("--per-root-k", type=int, default=8, help="contracts per underlying, 1..32")
+    g.add_argument("--topk-backend", choices=TOPK_BACKENDS, default="auto")
     g = p.add_argument_group("quote bars")
     g.add_argument("--bar-seconds", type=int, default=d.bar_seconds)
     g.add_argument("--window-seconds", type=int, default=d.window_seconds)
@@ -141,7 +147,11 @@ def equity_analytics_parser() -> argparse.ArgumentParser:
     add_bar_flags(p)
 
     g = p.add_argument_group("analytics")
-    g.add_argument("--analytics-backend", choices=("compare", "cpu", "gpu"), default="compare")
+    g.add_argument(
+        "--analytics-backend",
+        choices=("compare", "cpu", "gpu"),
+        help="defaults to compare for dense risk and gpu for sparse modes",
+    )
     g.add_argument(
         "--interval",
         type=float,
@@ -202,6 +212,7 @@ def equity_analytics_parser() -> argparse.ArgumentParser:
 
 def bar_settings(args: argparse.Namespace) -> BarSettings:
     """The bar flags as ``BarSettings``; ValueError under the ``QuoteBars`` rules."""
+    validate_risk(args.risk_mode, args.topk_cov, args.per_root_k, args.topk_backend)
     return BarSettings(**{f.name: getattr(args, f.name) for f in dataclasses.fields(BarSettings)})
 
 
@@ -216,6 +227,10 @@ def normalize(args: argparse.Namespace) -> argparse.Namespace:
         gpu, host = defaults.gpu_ring_size, defaults.host_ring_size
         args.ring_size = gpu if gpu_front_end else host
 
+    if args.analytics_backend is None:
+        args.analytics_backend = "compare" if args.risk_mode == "dense" else "gpu"
+    if args.risk_mode != "dense" and args.analytics_backend == "compare":
+        usage_error("compare requires dense risk, use --analytics-backend gpu or cpu")
     if gpu_front_end and args.analytics_backend == "cpu":
         usage_error(
             f"--ingest {args.ingest} runs GPU analytics: use --analytics-backend compare or gpu"

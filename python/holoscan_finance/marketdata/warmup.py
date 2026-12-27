@@ -133,7 +133,8 @@ def warm_bars_kernels(settings: Mapping[str, float], gpu_device: int = 0) -> flo
         observe([late, gap], expected)
         bars.window()
 
-    return _once("bars", gpu_device, warm)
+    name = "bars" if settings.get("risk_mode", "dense") == "dense" else "sparse bars"
+    return _once(name, gpu_device, warm)
 
 
 def warm_risk_kernels(gpu_device: int = 0) -> float:

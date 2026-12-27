@@ -24,6 +24,24 @@ if TYPE_CHECKING:
     from ..marketdata.records import ReplayBatch
 
 
+def selected_risk(result: dict) -> dict:
+    """Bound sparse JSON vectors to the covariance set. The eligible count stays global."""
+    ids = result["covariance_indices"]
+    positions = np.searchsorted(result["eligible_indices"], ids)
+    out = dict(result, eligible_indices=ids, annual_vol=result["annual_vol"][positions])
+    for name in (
+        "eligible_indices",
+        "annual_vol",
+        "heatmap_indices",
+        "heatmap",
+        "covariance_probes",
+    ):
+        if name in out:
+            out[name] = out[name].tolist()
+    out["covariance_indices"] = out["eligible_indices"]
+    return out
+
+
 def percentiles(values):
     a = np.asarray(values, dtype=float)
     if not len(a):
@@ -174,6 +192,18 @@ class LatencyCapture:
         rows = work["rows"]
         rows = rows.get() if hasattr(rows, "get") and not isinstance(rows, np.ndarray) else rows
         digest.update(np.asarray(rows, dtype="<f8").tobytes())
+        if "book_ids" in work:
+            digest.update(np.asarray(work["book_ids"], dtype="<u4").tobytes())
+        validation_keys = (
+            "eligible_indices",
+            "annual_vol",
+            "heatmap_indices",
+            "heatmap",
+            "covariance_probes",
+        )
+        if "covariance_indices" in result:
+            result = selected_risk(result)
+            validation_keys += ("covariance_indices",)
         with self.lock:
             if self.closed:
                 return
@@ -195,16 +225,7 @@ class LatencyCapture:
                             "eligible",
                         )
                     },
-                    validation={
-                        k: result[k]
-                        for k in (
-                            "eligible_indices",
-                            "annual_vol",
-                            "heatmap_indices",
-                            "heatmap",
-                            "covariance_probes",
-                        )
-                    },
+                    validation={k: result[k] for k in validation_keys},
                 )
             )
 

@@ -277,3 +277,39 @@ def test_a_window_the_worker_lost_is_resent_in_full_and_published():
         assert r.stats.error is None
     finally:
         r.stop()
+
+
+def test_per_root_worker_keeps_arrays_and_refreshes_underlyings_after_a_seek():
+    pytest.importorskip("threadpoolctl")
+    r = RollingRisk(
+        backend="cpu",
+        executor="process",
+        risk_mode="per-root-topk",
+        per_root_k=1,
+        cpu_threads=1,
+        min_interval_ns=0,
+    )
+    rows = np.random.default_rng(3).normal(size=(21, 5))
+    books = np.array([2, 0, 4, 1, 3], dtype=np.uint32)
+    r.start()
+    try:
+        for generation, roots in enumerate((np.zeros(5, np.int32), np.arange(5)), start=1):
+            for offset in (0, 1):
+                w = BarWindow(
+                    tuple(rows[offset : offset + 20]),
+                    np.arange(offset, offset + 20),
+                    generation,
+                    offset + 20,
+                    0,
+                    book_ids=books,
+                    universe=5,
+                    root_ids=roots,
+                )
+                r.offer(w)
+                result = _wait_for_update(r).result
+                assert result["method"] == ("incremental" if offset else "rebuild")
+                for key in ("eligible_indices", "annual_vol", "covariance_indices", "heatmap"):
+                    assert isinstance(result[key], np.ndarray)
+                assert len(result["covariance_indices"]) == (1 if generation == 1 else 5)
+    finally:
+        r.stop()

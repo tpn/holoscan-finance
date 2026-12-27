@@ -20,6 +20,7 @@ import numpy as np
 from ..payloads import BarCounters, BarWindow, SymbolSnapshot
 from ..settings import BarSettings
 from .bars import QuoteBars
+from .covariance import symbol_roots
 from .gpu_bars import GpuQuoteBars, GpuReplayBatch, apply_sequence
 from .gpu_sbe import FIELDS
 from .records import EVENT_DTYPE, ReplayBatch
@@ -67,11 +68,19 @@ class BarBuilder:
     sequence_gaps: int
     engine: QuoteBars | GpuQuoteBars | None
 
-    def __init__(self, settings: BarSettings, *, backend: str = "gpu", gpu_device: int = 0) -> None:
+    def __init__(
+        self,
+        settings: BarSettings,
+        *,
+        backend: str = "gpu",
+        gpu_device: int = 0,
+        risk_mode: str = "dense",
+    ) -> None:
         if backend not in ("gpu", "cpu"):
             raise ValueError(f"bars backend must be gpu or cpu, got {backend!r}")
         self.settings, self.backend, self.gpu_device = settings, backend, gpu_device
         self._gpu = backend == "gpu"
+        self.risk_mode = risk_mode
         self.generation, self.expected = None, 1
         self.stale_packets = self.sequence_gaps = 0
         self.engine = None
@@ -96,8 +105,14 @@ class BarBuilder:
         """A new engine for ``directory.symbols``; the next expected sequence is 1."""
         engine = GpuQuoteBars if self._gpu else QuoteBars
         with self._device(self._gpu):
-            self.engine = engine(directory.symbols, **self.settings.as_params())
+            self.engine = engine(
+                directory.symbols, risk_mode=self.risk_mode, **self.settings.as_params()
+            )
         self._symbols = directory.symbols
+        self._root_ids = None
+        if self.risk_mode == "per-root-topk":
+            self._root_ids = symbol_roots(self._symbols)
+            self._root_ids.flags.writeable = False
         self.generation, self.expected = directory.generation, 1
         self._first_ns = self._last_ns = None
         self._emitted = 0
@@ -132,6 +147,9 @@ class BarBuilder:
             engine.completed_bars,
             engine.bar_recv_ns,
             device=self._gpu,
+            book_ids=engine.active.closed if engine.active else None,
+            universe=len(self._symbols) if engine.active else None,
+            root_ids=self._root_ids,
         )
 
     def _arrived(self) -> None:

@@ -80,7 +80,7 @@ import numpy as np
 from ..analytics import workers
 from ..analytics.agreement import agreement, compare_results
 from ..analytics.rolling import RollingRisk
-from ..marketdata.covariance import slide
+from ..marketdata.covariance import RISK_MODES, TOPK_BACKENDS, slide, validate_risk
 from ..payloads import BarWindow
 
 BARS = 60
@@ -174,41 +174,69 @@ def summary(values: list[float]) -> dict | None:
     )
 
 
-def oracle(rows: np.ndarray, bar_seconds: int) -> dict:
+def oracle(
+    rows: np.ndarray, bar_seconds: int, topk_cov=None, per_root_k=None, strikes=1020
+) -> dict:
     """An explicit NumPy computation of the documented statistics of the window ``rows``."""
     var = np.var(rows, axis=0, ddof=1)
     eligible = np.flatnonzero(np.isfinite(var) & (var > 1e-20))
     count = len(eligible)
-    want = dict(eligible=eligible.tolist(), count=count)
+    want = dict(eligible=eligible, count=count)
     if count == 0:
+        if topk_cov is not None:
+            want["covariance_indices"] = []
         return want
-    x = rows[:, eligible]
-    cov = np.atleast_2d(np.cov(x, rowvar=False, ddof=1))
+    names = eligible
+    if topk_cov is not None:
+        ranked = eligible[np.argsort(-var[eligible], kind="stable")]
+        if per_root_k is None:
+            names = np.sort(ranked[:topk_cov])
+        else:
+            # Independent oracle: walk the global order and skip full roots.
+            counts = {}
+            chosen = []
+            for book in ranked:
+                root = book // strikes
+                if counts.get(root, 0) < per_root_k:
+                    chosen.append(book)
+                    counts[root] = counts.get(root, 0) + 1
+                    if len(chosen) == topk_cov:
+                        break
+            names = np.sort(chosen)
+        want["covariance_indices"] = names
+    k = len(names)
+    cov = np.atleast_2d(np.cov(rows[:, names], rowvar=False, ddof=1))
     std = np.sqrt(np.diag(cov))
-    top = np.argsort(-var[eligible], kind="stable")[:24]
-    probe = np.linspace(0, count - 1, min(32, count), dtype=int)
+    top = np.argsort(-var[names], kind="stable")[:24]
+    probe = np.linspace(0, k - 1, min(32, k), dtype=int)
     want.update(
-        vol=std * (252 * 6.5 * 3600 / bar_seconds) ** 0.5,
-        heat_index=eligible[top].tolist(),
+        vol=(std if topk_cov is None else np.sqrt(var[eligible]))
+        * (252 * 6.5 * 3600 / bar_seconds) ** 0.5,
+        heat_index=names[top],
         heatmap=np.clip(cov[np.ix_(top, top)] / np.outer(std[top], std[top]), -1, 1),
         probes=cov[np.ix_(probe, probe)],
         mean=None,
     )
-    if count > 1:
+    if k > 1:
         full = cov / np.outer(std, std)
-        want["mean"] = (full.sum() - np.trace(full)) / (count * (count - 1))
+        want["mean"] = (full.sum() - np.trace(full)) / (k * (k - 1))
     return want
 
 
 def matches_oracle(want: dict, result: dict) -> bool:
     """``result`` against ``oracle()`` of its window."""
-    if result["eligible_indices"] != want["eligible"] or result["eligible"] != want["count"]:
+    if (
+        not np.array_equal(result["eligible_indices"], want["eligible"])
+        or result["eligible"] != want["count"]
+    ):
+        return False
+    if not np.array_equal(want.get("covariance_indices"), result.get("covariance_indices")):
         return False
     if want["count"] == 0:
-        return result["annual_vol"] == [] and result["mean_correlation"] is None
+        return len(result["annual_vol"]) == 0 and result["mean_correlation"] is None
     ok = (
         np.allclose(result["annual_vol"], want["vol"], rtol=1e-8, atol=1e-10)
-        and result["heatmap_indices"] == want["heat_index"]
+        and np.array_equal(result["heatmap_indices"], want["heat_index"])
         and np.allclose(result["heatmap"], want["heatmap"], rtol=1e-8, atol=1e-8)
         and np.allclose(result["covariance_probes"], want["probes"], rtol=1e-8, atol=1e-14)
     )
@@ -217,9 +245,10 @@ def matches_oracle(want: dict, result: dict) -> bool:
     return bool(ok and abs(result["mean_correlation"] - want["mean"]) <= 1e-9)
 
 
-def oracle_agrees(rows: np.ndarray, result: dict, bar_seconds: int) -> bool:
+def oracle_agrees(rows: np.ndarray, result: dict, bar_seconds: int, strikes=1020) -> bool:
     """``result`` against an explicit NumPy computation of the documented statistics."""
-    return matches_oracle(oracle(rows, bar_seconds), result)
+    want = oracle(rows, bar_seconds, result.get("topk_cov"), result.get("per_root_k"), strikes)
+    return matches_oracle(want, result)
 
 
 class Competitor:
@@ -264,13 +293,23 @@ def caller(backend: str, r: np.ndarray, times: np.ndarray, args):
     """``(call(generation, a, b) -> result, stop)``: bars ``a..b-1`` as one window of
     ``backend``, the way the application hands it over."""
     workers.reset()
+    risk_params = dict(
+        risk_mode=args.risk_mode,
+        topk_cov=args.topk_cov,
+        topk_backend=args.topk_backend,
+        per_root_k=args.per_root_k,
+    )
+    if args.risk_mode == "per-root-topk":
+        risk_params["root_ids"] = np.arange(r.shape[1], dtype=np.int32) // args.strikes_per_root
     if backend == "gpu":
         import cupy as cp
 
         cp.cuda.Device(args.gpu_device).use()
         parts = [cp.asarray(row) for row in r]
         cp.cuda.Device(args.gpu_device).synchronize()  # parts are complete, as bars emit them
-        risk = RollingRisk(backend="gpu", min_interval_ns=0, gpu_device=args.gpu_device)
+        risk = RollingRisk(
+            backend="gpu", min_interval_ns=0, gpu_device=args.gpu_device, **risk_params
+        )
         risk.start()
 
         def call(generation: int, a: int, b: int) -> dict:
@@ -294,17 +333,18 @@ def caller(backend: str, r: np.ndarray, times: np.ndarray, args):
         def call(generation: int, a: int, b: int) -> dict:
             rows = new_rows(generation, a, b)
             return workers.gpu_window(
-                rows, times[a:b], generation, BAR_SECONDS, args.gpu_device, BARS
+                rows, times[a:b], generation, BAR_SECONDS, args.gpu_device, BARS, **risk_params
             )
 
     else:
         # Tuned for the universe before its first window, as the manifest has it tuned.
-        workers.tune_cpu(r.shape[1], BARS, BAR_SECONDS, args.cpu_threads)
+        width = r.shape[1] if args.risk_mode == "dense" else min(r.shape[1], args.topk_cov)
+        workers.tune_cpu(width, BARS, BAR_SECONDS, args.cpu_threads)
 
         def call(generation: int, a: int, b: int) -> dict:
             rows = new_rows(generation, a, b)
             return workers.cpu_window(
-                rows, times[a:b], generation, BAR_SECONDS, args.cpu_threads, BARS
+                rows, times[a:b], generation, BAR_SECONDS, args.cpu_threads, BARS, **risk_params
             )
 
     return call, lambda: None
@@ -409,6 +449,10 @@ def run_backend(backend: str, r: np.ndarray, times: np.ndarray, slides: int, arg
         wall_ms=summary(wall_inc),
         rebuild_engine_ms=summary(engine_rebuild),
     )
+    if args.risk_mode != "dense":
+        stats.update(
+            topk_backend=result["topk_backend"], covariance_books=len(result["covariance_indices"])
+        )
     if backend == "cpu":
         stats["threads"] = result["threads"]
         stats["thread_trials_ms"] = result["cpu_thread_trials_ms"]
@@ -513,11 +557,11 @@ def run_kinds(
     return stats, kept
 
 
-def kinds_check(r: np.ndarray, kept: dict) -> dict:
+def kinds_check(r: np.ndarray, kept: dict, topk_cov=None, per_root_k=None, strikes=1020) -> dict:
     """``--kinds --check`` of one pass: every kept result against the NumPy oracle of its
     window, and ``gpu``/``gpu-host`` against the ``cpu`` backend (agreement and matched
     work); ``kept[backend][side]`` lists the results in ``KINDS`` order, cycle by cycle."""
-    want = {(a, b): oracle(r[a:b], BAR_SECONDS) for _, a, b in KINDS}
+    want = {(a, b): oracle(r[a:b], BAR_SECONDS, topk_cov, per_root_k, strikes) for _, a, b in KINDS}
     check = {}
     for backend, sides in kept.items():
         for side, results in sides.items():
@@ -581,6 +625,16 @@ def kinds_table(report: dict) -> str:
 def run(args: argparse.Namespace) -> dict:
     backends = args.backends.split(",")
     allowed = KIND_BACKENDS if args.kinds else BACKENDS
+    try:
+        validate_risk(args.risk_mode, args.topk_cov, args.per_root_k, args.topk_backend)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    if args.strikes_per_root < 1 or args.strikes_per_root > 2**31 - 1:
+        raise SystemExit("--strikes-per-root must be positive and fit int32")
+    if args.boundary_ties and (args.returns or args.risk_mode == "dense"):
+        raise SystemExit("--boundary-ties needs synthetic sparse risk")
+    if args.risk_mode != "dense" and "compare" in backends:
+        raise SystemExit("compare requires dense risk; use --backends gpu,cpu --check")
     if not set(backends) <= set(allowed):
         raise SystemExit(f"--backends: choose from {', '.join(allowed)}")
     if args.kinds and (args.phases or args.gap_ms):
@@ -613,11 +667,26 @@ def run(args: argparse.Namespace) -> dict:
     return report
 
 
+def _bench_returns(size, bars, args):
+    r = returns(size, bars, args.returns, args.seed, args.save_returns)
+    if args.boundary_ties:
+        # Exactly equal, above all other synthetic scores. Cross both the
+        # per-root and global cutoffs on the 1,500 x 1,020 option grid.
+        ids = np.arange(size)
+        tied = (
+            (ids % args.strikes_per_root < 320)
+            if args.risk_mode == "per-root-topk"
+            else (ids < 320)
+        )
+        r[:, tied] = np.where(np.arange(bars) % 2, 0.5, -0.5)[:, None]
+    return r
+
+
 def run_size(size: int, backends: list[str], args) -> dict:
     """The one-bar slides (or ``--phases``) of every backend at ``size`` symbols."""
     slides = args.large_windows if size > LARGE else args.windows
     bars = PHASE_BARS if args.phases else BARS + slides + 1
-    r = returns(size, bars, args.returns, args.seed, args.save_returns)
+    r = _bench_returns(size, bars, args)
     times = (1_743_514_200 + BAR_SECONDS * np.arange(len(r), dtype=np.int64)) * 10**9
     times.flags.writeable = False
     entry, outputs = {}, {}
@@ -634,7 +703,10 @@ def run_size(size: int, backends: list[str], args) -> dict:
             windows = [r[k : k + BARS] for k in range(slides + 1)]
         check = {}
         for backend, results in outputs.items():
-            ok = sum(oracle_agrees(w, x, BAR_SECONDS) for w, x in zip(windows, results))
+            ok = sum(
+                oracle_agrees(w, x, BAR_SECONDS, args.strikes_per_root)
+                for w, x in zip(windows, results, strict=True)
+            )
             check[f"{backend}_vs_oracle"] = f"{ok}/{len(results)}"
             if backend != "cpu" and "cpu" in outputs:
                 pairs = zip(outputs["cpu"], results)
@@ -647,7 +719,7 @@ def run_size(size: int, backends: list[str], args) -> dict:
 
 def run_size_kinds(size: int, backends: list[str], args) -> dict:
     """``--kinds`` at ``size`` symbols: every backend back to back, then at the cadence."""
-    r = returns(size, KIND_BARS, args.returns, args.seed, args.save_returns)
+    r = _bench_returns(size, KIND_BARS, args)
     times = (1_743_514_200 + BAR_SECONDS * np.arange(len(r), dtype=np.int64)) * 10**9
     times.flags.writeable = False
     passes = [("back_to_back", args.kinds, 0.0)]
@@ -672,7 +744,13 @@ def run_size_kinds(size: int, backends: list[str], args) -> dict:
             print(size, name, backend, json.dumps(brief), flush=True)
         entry["passes"][name] = runs
         if args.check:
-            check = kinds_check(r, kept)
+            check = kinds_check(
+                r,
+                kept,
+                args.topk_cov if args.risk_mode != "dense" else None,
+                args.per_root_k if args.risk_mode == "per-root-topk" else None,
+                args.strikes_per_root,
+            )
             for backend in backends:
                 if backend == "compare":
                     check["compare_agreement"] = runs[backend]["agreement"]
@@ -704,6 +782,18 @@ def parser() -> argparse.ArgumentParser:
         "--backends",
         default="gpu,cpu",
         help=f"comma list of {', '.join(BACKENDS)}; --kinds also compare",
+    )
+    p.add_argument("--risk-mode", choices=RISK_MODES, default="dense")
+    p.add_argument(
+        "--topk-cov", type=int, default=256, help="sparse-topk covariance width, 24..2048"
+    )
+    p.add_argument("--topk-backend", choices=TOPK_BACKENDS, default="auto")
+    p.add_argument("--per-root-k", type=int, default=8, help="maximum names per root, 1..32")
+    p.add_argument(
+        "--strikes-per-root", type=int, default=1020, help="consecutive books per benchmark root"
+    )
+    p.add_argument(
+        "--boundary-ties", action="store_true", help="inject exact ties in synthetic sparse returns"
     )
     p.add_argument("--windows", type=int, default=300, help="slides after the first window")
     p.add_argument("--large-windows", type=int, default=40, help=f"slides above {LARGE:,} symbols")

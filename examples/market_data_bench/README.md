@@ -95,6 +95,10 @@ python3 examples/market_data_bench/market_data_bench.py \
 | `--report PATH`, `--timeout-s` (1800) | the report file; fail if not drained by then |
 | `--plan-only`, `--plan-json PATH` | compile and check only |
 
+The default is `--risk-mode dense`. For volatility across eligible books with
+bounded covariance, see [sparse rolling risk](../../docs/sparse-risk.md) and the
+`sparse-topk` and `per-root-topk` modes.
+
 ## Report and gates
 
 The report is printed and written to `--report`. It holds the termination, the stop

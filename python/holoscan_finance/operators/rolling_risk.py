@@ -19,6 +19,7 @@ import holoscan as hs
 
 from ..analytics.rolling import RollingRisk
 from ..ingest.affinity import normalize_cpu_list
+from ..marketdata.covariance import RISK_MODES, TOPK_BACKENDS
 from ..ref import Ref
 from ..telemetry.stats import RiskStats
 from ._common import PendingEmits, lane_cpus, ref_obj
@@ -32,6 +33,10 @@ class RollingRiskOp(hs.Operator):
     validate = hs.Output("validate", hs.pyobject)
 
     backend = hs.Param("gpu", allowed=["gpu", "cpu"], description="covariance engine backend")
+    risk_mode = hs.Param("dense", allowed=list(RISK_MODES))
+    topk_cov = hs.Param(256, range=(24, 2048), description="sparse covariance capacity")
+    per_root_k = hs.Param(8, range=(1, 32), description="maximum contracts per underlying")
+    topk_backend = hs.Param("auto", allowed=list(TOPK_BACKENDS))
     executor = hs.Param(
         "inline",
         allowed=["inline", "process"],
@@ -104,6 +109,10 @@ class RollingRiskOp(hs.Operator):
         self._risk = RollingRisk(
             backend=self.backend,
             executor=self.executor,
+            risk_mode=self.risk_mode,
+            topk_cov=self.topk_cov,
+            per_root_k=self.per_root_k,
+            topk_backend=self.topk_backend,
             bar_seconds=self.bar_seconds,
             gpu_device=self.gpu_device,
             min_interval_ns=self.min_interval_us * 1000,

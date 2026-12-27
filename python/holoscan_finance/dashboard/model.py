@@ -24,6 +24,7 @@ import numpy as np
 
 from ..equity.mapping import PROTOCOL
 from ..settings import GPU_INGEST_MODES
+from ..telemetry.capture import selected_risk
 
 TRANSPORT = "FIX Simple Binary Encoding 1.0 / UDP · equity replay schema"
 MESSAGE_COUNT_SCOPE = "SBE entries (one per observation); replay rate is source observations/s"
@@ -84,7 +85,8 @@ class DashboardModel:
     def snapshot(self) -> dict:
         """``GET /snapshot`` (including ``engine``)."""
         result = self._snapshot()
-        result["universe"] = list(result["universe"])
+        if isinstance(result["universe"], tuple):
+            result["universe"] = list(result["universe"])
         return result
 
     def snapshot_json(self) -> bytes:
@@ -105,7 +107,7 @@ class DashboardModel:
         return encoded
 
     def _snapshot(self) -> dict:
-        """The snapshot, with the universe as the directory's own tuple."""
+        """The snapshot, with the full directory tuple or the selected sparse labels."""
         c = self.ctx
         d = c.directory.current  # one lock-free read: every part below uses this generation
         view = c.results.view()
@@ -128,6 +130,20 @@ class DashboardModel:
             profile={k: d.manifest[k] for k in PROFILE_KEYS} if d is not None else {},
             universe=d.symbols if d is not None else (),
         )
+        # Dense snapshots retain the directory tuple. Sparse snapshots expose the
+        # selected BookId -> symbol map, even for a non-contiguous active set.
+        live = view["live"]
+        if (live and "covariance_indices" in live) or getattr(
+            c.args, "risk_mode", "dense"
+        ) != "dense":
+            result["universe"] = {}
+            if live and d is not None and live["generation"] == d.generation:
+                result["live"] = selected_risk(live)
+                result["universe"] = {
+                    str(i): d.symbols[i] for i in result["live"]["covariance_indices"]
+                }
+            else:
+                result["live"] = None
         if d is not None:  # observations exist from the first manifest on
             # One read: the bars lane replaces the counters per batch and drops them at a
             # generation change. Before this generation's first batch: zeros.
@@ -136,7 +152,7 @@ class DashboardModel:
             result["observations"] = {
                 k: getattr(counters, k) if current else 0 for k in OBSERVATION_KEYS
             }
-            prices = self._prices(d.generation, view["live"])
+            prices = self._prices(d.generation, result["live"])
             if prices is not None:
                 result["prices"] = prices
         if view["rolling_timing"] is not None:
@@ -149,7 +165,7 @@ class DashboardModel:
         return result
 
     def _prices(self, generation: int, live: dict | None) -> list[dict] | None:
-        """The 30 most volatile eligible instruments, ranked by annual volatility."""
+        """The 30 highest annual volatilities in the displayed set."""
         snap = self.ctx.bars_stats.symbol_snapshot
         if (
             not live

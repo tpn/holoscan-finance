@@ -24,6 +24,7 @@ from contextlib import nullcontext
 import holoscan as hs
 
 from ..marketdata.bar_builder import BarBuilder
+from ..marketdata.covariance import RISK_MODES
 from ..marketdata.gpu_bars import GpuReplayBatch
 from ..marketdata.warmup import warm_bars_kernels
 from ..ref import Ref
@@ -41,6 +42,7 @@ class QuoteBarsOp(hs.Operator):
     backend = hs.Param(
         "gpu", allowed=["gpu", "cpu"], description="gpu: GpuQuoteBars; cpu: QuoteBars"
     )
+    risk_mode = hs.Param("dense", allowed=list(RISK_MODES))
     bar_seconds = hs.Param(5, description="bar length; the five bar Params follow BarSettings")
     window_seconds = hs.Param(300)
     stale_seconds = hs.Param(30)
@@ -78,8 +80,13 @@ class QuoteBarsOp(hs.Operator):
 
             cp.cuda.Device(self.gpu_device).use()
             if self.warmup:
-                warm_bars_kernels(settings.as_params(), self.gpu_device)
-        self._builder = BarBuilder(settings, backend=self.backend, gpu_device=self.gpu_device)
+                params = settings.as_params()
+                if self.risk_mode != "dense":
+                    params["risk_mode"] = self.risk_mode
+                warm_bars_kernels(params, self.gpu_device)
+        self._builder = BarBuilder(
+            settings, backend=self.backend, gpu_device=self.gpu_device, risk_mode=self.risk_mode
+        )
         self._snapshot_ns = self.snapshot_period_ms * 1_000_000
         self._snapshot_due = 0
 
