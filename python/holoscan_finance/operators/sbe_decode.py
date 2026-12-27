@@ -1,10 +1,11 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""``SbeDecodeOp``: the Python reference SBE decoder of the host front ends.
+"""``SbeDecodeOp``: the SBE decoder of the host front ends.
 
 Ports: ``packets`` (in, ``PacketBatch``) -> ``events`` (out, ``list[ReplayBatch]``, one
-batch per accepted packet). Edges: ``lossless(16)`` from the source and ``lossless(16)``
-into ``QuoteBarsOp(backend="cpu")``, all in the ``ingest`` lane (no hop per packet). The
+batch per accepted packet, or a grouped ``NativeBatch`` in a list with ``cpu_native``).
+Edges: ``lossless(16)`` from the source and into ``QuoteBarsOp`` with the matching
+``cpu`` or ``cpu-native`` backend, all in the ``ingest`` lane (no hop per packet). The
 directory is read once per batch, immediately before decoding, so a ``POST /manifest``
 reaches the next batch; packets from another sender port are stale. Processor:
 ``equity.host_decoder.HostSbeDecoder`` (the host reference path).
@@ -30,6 +31,8 @@ class SbeDecodeOp(hs.Operator):
     packets = hs.Input("packets", hs.pyobject)
     events = hs.Output("events", hs.pyobject)
 
+    cpu_native = hs.Param(False, description="native decode for QuoteBarsOp(cpu-native)")
+    native_threads = hs.Param(1, range=(1, 256), description="workers for native CPU decode")
     directory = hs.Param(
         Ref(), description="Ref(Knob[FeedDirectory]); empty: every packet is stale"
     )
@@ -43,20 +46,25 @@ class SbeDecodeOp(hs.Operator):
         return hs.Contract().trigger(hs.OnEach(self.packets))
 
     def start(self) -> None:
-        self._decoder = HostSbeDecoder()
+        self._decoder = HostSbeDecoder(native=self.cpu_native, threads=self.native_threads)
         self._knob = self.directory.obj
         self._stats = ref_obj(self.stats, IngestStats)
         self._tap = self.tap.obj
 
     def compute(self, ctx: hs.ExecutionContext) -> None:
         batch = self.packets.receive_data()
-        out, n = self._decoder.decode(batch, self._knob.get() if self._knob is not None else None)
+        directory = self._knob.get() if self._knob is not None else None
+        out, n = self._decoder.decode_group(batch, directory)
         st = self._stats
         st.messages += n.messages
         st.stale_packets += n.stale
         st.decode_malformed += n.malformed
         if self._tap is not None and self._tap.active:
-            self._tap.record_host_batches(out)
+            if self.cpu_native:
+                for group in out:
+                    self._tap.record_native_batch(group)
+            else:
+                self._tap.record_host_batches(out)
         if out:
             self.events.emit(out)
             st.event_batches += 1

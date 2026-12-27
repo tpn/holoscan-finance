@@ -57,6 +57,10 @@ Only the front end changes between ingest modes; every operator after it is shar
 GPU front ends always run GPU analytics (`compare` or `gpu`), so market data never reaches
 the CPU.
 
+For `udp` and `daqiri-host`, add `--cpu-native --native-threads N` to run
+[parallel CPU decode and bars](../../docs/NATIVE_CPU.md). This also enables
+native UDP burst receive for `udp`. Risk placement stays the same.
+
 ## Run
 
 With the Holoscan CLI (`holoscan run equity_analytics <mode>`), on any GPU host:

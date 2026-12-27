@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Quote bars for one feed generation on the GPU or with NumPy: the processor of ``QuoteBarsOp``.
+"""Quote bars for one feed generation: the processor of ``QuoteBarsOp``.
 
-gpu: ``GpuQuoteBars`` + ``apply_sequence``; cpu: ``QuoteBars`` + ``SequenceTracker``.
+gpu: ``GpuQuoteBars`` + ``apply_sequence``, cpu: ``QuoteBars`` + ``SequenceTracker``,
+cpu-native: ``NativeQuoteBars.observe_sequence``.
 Batches of other generations are stale, a sequence gap resets the marks, and a window is
 produced only when a bar closed. ``counters()`` and ``symbol_snapshot()`` give the immutable
 host mirrors that the bars lane publishes, so the HTTP thread never touches CUDA (gpu: one
@@ -27,6 +28,7 @@ from .sequence import SequenceTracker
 
 if TYPE_CHECKING:
     from ..equity.manifest import FeedDirectory
+    from .native_cpu import NativeQuoteBars
 
 
 def host_batches_from_gpu(batch: GpuReplayBatch) -> list[ReplayBatch]:
@@ -57,7 +59,7 @@ def host_batches_from_gpu(batch: GpuReplayBatch) -> list[ReplayBatch]:
 
 
 class BarBuilder:
-    """One bars engine (``QuoteBars`` or ``GpuQuoteBars``) plus the generation and sequence
+    """One bars engine plus the generation and sequence
     state in front of it. ``stale_packets`` and ``sequence_gaps`` are run totals."""
 
     backend: str
@@ -65,11 +67,19 @@ class BarBuilder:
     expected: int
     stale_packets: int
     sequence_gaps: int
-    engine: QuoteBars | GpuQuoteBars | None
+    engine: QuoteBars | GpuQuoteBars | NativeQuoteBars | None
 
-    def __init__(self, settings: BarSettings, *, backend: str = "gpu", gpu_device: int = 0) -> None:
-        if backend not in ("gpu", "cpu"):
-            raise ValueError(f"bars backend must be gpu or cpu, got {backend!r}")
+    def __init__(
+        self,
+        settings: BarSettings,
+        *,
+        backend: str = "gpu",
+        gpu_device: int = 0,
+        native_threads: int = 1,
+    ) -> None:
+        if backend not in ("gpu", "cpu", "cpu-native"):
+            raise ValueError(f"bars backend must be gpu, cpu or cpu-native, got {backend!r}")
+        self.native_threads = native_threads
         self.settings, self.backend, self.gpu_device = settings, backend, gpu_device
         self._gpu = backend == "gpu"
         self.generation, self.expected = None, 1
@@ -94,16 +104,23 @@ class BarBuilder:
 
     def reset(self, directory: FeedDirectory) -> None:
         """A new engine for ``directory.symbols``; the next expected sequence is 1."""
-        engine = GpuQuoteBars if self._gpu else QuoteBars
-        with self._device(self._gpu):
-            self.engine = engine(directory.symbols, **self.settings.as_params())
+        if self.backend == "cpu-native":
+            from .native_cpu import NativeQuoteBars
+
+            self.engine = NativeQuoteBars(
+                directory.symbols, threads=self.native_threads, **self.settings.as_params()
+            )
+        else:
+            engine = GpuQuoteBars if self._gpu else QuoteBars
+            with self._device(self._gpu):
+                self.engine = engine(directory.symbols, **self.settings.as_params())
         self._symbols = directory.symbols
         self.generation, self.expected = directory.generation, 1
         self._first_ns = self._last_ns = None
         self._emitted = 0
 
     def observe(self, batches: list) -> BarWindow | None:
-        """Apply one input message (``list[GpuReplayBatch]`` or ``list[ReplayBatch]``); the new
+        """Apply one input message of GPU, native or replay batches. Return the new
         window when a bar closed and enough bars exist, else None."""
         engine = self.engine
         if engine is None or not batches:
@@ -111,6 +128,19 @@ class BarBuilder:
         if self._gpu:
             with self._device():
                 self._observe_gpu(batches)
+        elif self.backend == "cpu-native":
+            from .native_cpu import NativeBatch
+
+            if not all(isinstance(b, (ReplayBatch, GpuReplayBatch, NativeBatch)) for b in batches):
+                raise TypeError("cpu-native bars take ReplayBatch, GpuReplayBatch or NativeBatch")
+            if any(b.generation == self.generation for b in batches):
+                self._arrived()
+            with self._device(any(isinstance(b, GpuReplayBatch) for b in batches)):
+                self.expected, stale, gaps = engine.observe_sequence(
+                    batches, self.generation, self.expected
+                )
+            self.stale_packets += stale
+            self.sequence_gaps += gaps
         else:
             self._observe_cpu(batches)
         if engine.completed_bars == self._emitted:

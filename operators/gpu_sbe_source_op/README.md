@@ -1,6 +1,15 @@
 # GpuSbeSourceOp
 
-GPUDirect receive for FIX SBE market data. The NIC writes frames straight into GPU memory and
+The default `ingest="gpudirect"` path below receives FIX SBE market data
+through DAQIRI. For finite SBE v1 sessions, see the [wire benchmark](../../docs/WIRE_INGEST.md).
+With `ingest="verbs-ud"` or `"udp-native"`, pass `wire_session=Ref(session)`
+and optional `wire_books` ordinals. The native worker owns GPU decoding and
+bars. In this mode `events` emits one final report dictionary to a callback
+sink. This path needs neither DAQIRI nor DPDK.
+
+## Default GPUDirect mode
+
+The NIC writes frames straight into GPU memory and
 CUDA kernels unpack and decode them, so no packet payload ever reaches the CPU:
 
 ```text

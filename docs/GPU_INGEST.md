@@ -1,5 +1,8 @@
 # GPUDirect ingest: NIC → GPU memory → GPU decode → GPU quote bars
 
+See [native SBE v1 wire ingest](WIRE_INGEST.md) for the opt-in RoCE UD and Linux
+UDP benchmark with CompactPilot, quote bars and live strike replacement.
+
 `--ingest gpudirect` keeps market data on the GPU from the network card onward. DAQIRI
 receives SBE packets straight into GPU memory (GPUDirect RDMA over dma-buf), and CUDA
 kernels gather the UDP payloads, decode SBE and maintain the five-second quote bars. The

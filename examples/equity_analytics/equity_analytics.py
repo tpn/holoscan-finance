@@ -77,6 +77,7 @@ def compose(args: argparse.Namespace, ctx: EquityContext) -> tuple[hs.Graph, Lan
             "source",
             host=args.udp_host,
             port=args.udp_port,
+            cpu_native=args.cpu_native,
             batch_size=args.batch_messages,
             ring_size=args.ring_size,
             helper_cpus=helpers,
@@ -95,14 +96,23 @@ def compose(args: argparse.Namespace, ctx: EquityContext) -> tuple[hs.Graph, Lan
         )
     if gpu_front_end:  # decode is fused in the GPU sources: ring slots stay leased until decoded
         events, front = source.events, [source]
-    else:  # host paths: the Python reference decoder is its own operator
-        decode = g.op(SbeDecodeOp, "decode", directory=directory, stats=ingest, tap=Ref(ctx.tap))
+    else:  # host paths: decode is its own operator
+        decode = g.op(
+            SbeDecodeOp,
+            "decode",
+            cpu_native=args.cpu_native,
+            native_threads=args.native_threads,
+            directory=directory,
+            stats=ingest,
+            tap=Ref(ctx.tap),
+        )
         g.add_flow(source.packets, decode.packets, **lossless(16))
         events, front = decode.events, [source, decode]
     bars = g.op(
         QuoteBarsOp,
         "bars",
-        backend="gpu" if gpu_front_end else "cpu",
+        backend="gpu" if gpu_front_end else ("cpu-native" if args.cpu_native else "cpu"),
+        native_threads=args.native_threads,
         gpu_device=args.gpu_device,
         **ctx.settings.as_params(),
         directory=directory,

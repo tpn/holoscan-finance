@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from ..equity.manifest import FeedDirectory
     from ..marketdata.framing import PcapFrames
     from ..marketdata.gpu_sbe import DecodedPackets
+    from ..marketdata.native_cpu import NativeQuoteBars
     from ..settings import BarSettings
 
 # Packets HostReference decodes at once (as gpu_validate --chunk). Decoding holds about 4 KB
@@ -149,26 +150,50 @@ def ulps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 class HostReference:
-    """CPU oracle for one capture of one generation: host decode, the host sequence rules
-    and ``QuoteBars``, with every closed bar recorded."""
+    """CPU oracle for one capture of one generation. Record closed bars using the Python
+    reference by default or the native decoder and bars with ``native=True``."""
 
     directory: FeedDirectory
-    bars: QuoteBars
+    bars: QuoteBars | NativeQuoteBars
     tracker: SequenceTracker
 
-    def __init__(self, directory: FeedDirectory, settings: BarSettings) -> None:
+    def __init__(
+        self,
+        directory: FeedDirectory,
+        settings: BarSettings,
+        *,
+        native: bool = False,
+        threads: int = 1,
+    ) -> None:
         self.directory = directory
-        self.bars = QuoteBars(directory.symbols, **settings.as_params())
+        self._decoder = None
+        if native:
+            from ..marketdata.native_cpu import NativeDecoder, NativeQuoteBars
+
+            self._decoder = NativeDecoder(directory.universe, threads=threads)
+            self.bars = NativeQuoteBars(directory.symbols, threads=threads, **settings.as_params())
+        else:
+            self.bars = QuoteBars(directory.symbols, **settings.as_params())
         self.tracker = SequenceTracker(directory.generation)
         self._decode_counts: dict[str, int] = {}
         self._times: list[int] = []
         self._returns: list[np.ndarray] = []
 
     def feed(self, frames: PcapFrames, workers: int = 6) -> None:
-        """Decode every IPv4/UDP frame of ``frames`` (``workers`` as in ``host_decode``) and
+        """Decode every IPv4/UDP frame of ``frames`` (``workers`` for Python only) and
         feed the bars in capture order."""
         d = self.directory
         payloads = frames.payloads()
+        if self._decoder is not None:
+            tracker = self.tracker
+            tracker.expected, stale, gaps, self._decode_counts, times, rows = (
+                self.bars.feed_capture(self._decoder, payloads, d.midnight_ns, tracker.expected)
+            )
+            tracker.stale_packets += stale
+            tracker.sequence_gaps += gaps
+            self._times.extend(times)
+            self._returns.extend(rows)
+            return
         counts = dict.fromkeys(("packets", "received_messages", "messages", "rejected_packets"), 0)
         bar_ns = self.bars.bar_ns
         pending: list[ReplayBatch] = []

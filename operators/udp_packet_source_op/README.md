@@ -1,8 +1,8 @@
 # UdpPacketSourceOp
 
 SBE datagrams from a kernel UDP socket, the host baseline that runs anywhere. A drain
-thread moves every datagram into a host ring after only a header peek, so decode load can
-never make the kernel drop packets; overload is counted as `ring_dropped` instead. Each
+thread moves every datagram into a host ring after only a header peek, independently of decode.
+Ring overflow increments `ring_dropped`. Kernel drops can also occur. Each
 activation emits the oldest packets as one `PacketBatch` for `SbeDecodeOp`:
 
 ```text
@@ -24,6 +24,7 @@ Contract: `OnClock(poll_period_us)`.
 
 | Param | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `cpu_native` | bool | `False` | Use [native](../../docs/NATIVE_CPU.md) `recvmmsg` and framing, one receive timestamp per burst |
 | `host` | str | `"127.0.0.1"` | address to bind |
 | `port` | int | `26400` | UDP port to bind |
 | `recv_buf` | int | `67108864` | `SO_RCVBUF` bytes (capped by `net.core.rmem_max`) |

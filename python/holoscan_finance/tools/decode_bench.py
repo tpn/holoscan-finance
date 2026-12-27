@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Offline codec benchmark: Python vs compiled CPU (numba) vs GPU, same packets.
+"""Offline codec benchmark: Python, numba, GPU and optional native CPU.
 
 Each decoder starts where its receive path leaves the packets -- Python: one ``bytes``
 object per packet; CPU: a host slot array; GPU: a device slot array plus the per-packet
@@ -12,9 +12,14 @@ live sources do. "Decode + bars" adds the quote-bar stage each path uses: NumPy
 "Encode" packs the tape's observations into packets: ``pack_units`` (NumPy) from host
 rows, ``encode_units`` (CUDA) from device columns, the packets staying in each one's memory.
 
-Warm-up (numba/CUDA compilation) runs before timing. This measures the decode, bars and
-encode stages only; the live ingest ceiling also includes receive, scheduling and
-analytics, so do not compare these numbers with live packets/s figures.
+Add ``--cpu-ph --threads 1,4,8,16,32`` for native decode and fused NativeQuoteBars.
+``--only-cpu-ph`` skips the other backends and encode. With ``--sparse-books 1500000``
+the benchmark generates a separate v1 option fixture over 150 s with 25 entries per
+packet and checks the routed IDs before timing. Only cpu-ph supports that wire profile.
+
+Warm-up (including compilation and table construction) runs before timing. This measures
+the decode, bars and encode stages only. Live ingest also includes receive, scheduling
+and analytics, so do not compare these numbers with live packets/s figures.
 
     python -m holoscan_finance.tools.decode_bench --pcap data/synth/day.pcap --tape data/synth/tape
 
@@ -125,6 +130,54 @@ def run_cpu(
     return time.perf_counter() - t0, qb
 
 
+def run_native(staged, groups, midnight, symbols, threads, keys, ids, messages, record):
+    from ..marketdata.native_cpu import NativeDecoder, NativeQuoteBars
+
+    t0 = time.perf_counter()
+    decoder = NativeDecoder(len(symbols), threads=threads, keys=keys)
+    setup_s = time.perf_counter() - t0
+    print(f"cpu-ph {threads} thr  {decoder.info}  setup {setup_s:.3f} s", flush=True)
+    # Warm the decoder and independently check all sparse routes before either timer.
+    at = 0
+    for slots, lens in staged:
+        dec = decoder.decode_packets(slots, lens, midnight_ns=midnight)
+        if ids is None:
+            break
+        end = at + dec.total_events
+        if not np.array_equal(dec.columns["symbol_id"], ids[at:end]):
+            raise ValueError("v1 routing disagrees with the source book IDs")
+        at = end
+    if ids is not None and at != len(ids):
+        raise ValueError("incomplete v1 decode")
+    t0 = time.perf_counter()
+    decoded = 0
+    for slots, lens in staged:
+        decoded += decoder.decode_packets(slots, lens, midnight_ns=midnight).total_events
+    secs = time.perf_counter() - t0
+    if decoded != messages:
+        raise ValueError(f"cpu-ph decoded {decoded} of {messages} entries")
+    record("cpu-ph", threads, "decode", secs, router=decoder.info, setup_s=setup_s)
+
+    bars = NativeQuoteBars(symbols, threads=threads, **SETTINGS)
+    expected = 1
+    t0 = time.perf_counter()
+    for (slots, lens), (a, b) in zip(staged, groups):
+        expected, _, _, counts = bars.decode_observe(
+            decoder,
+            slots,
+            lens,
+            midnight_ns=midnight,
+            recv_ns=np.arange(a, b, dtype=np.int64),
+            expected=expected,
+        )
+        if counts["rejected_packets"]:
+            raise ValueError("cpu-ph rejected packets during decode+bars")
+    secs = time.perf_counter() - t0
+    if bars.events != messages:
+        raise ValueError(f"cpu-ph observed {bars.events} of {messages} entries")
+    record("cpu-ph", threads, "decode+bars", secs, bars, router=decoder.info)
+
+
 def run_gpu(
     staged: list[tuple[np.ndarray, np.ndarray]],
     groups: list[tuple[int, int]],
@@ -198,67 +251,86 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--packets", type=int, default=200_000)
     p.add_argument("--group-msgs", type=int, default=16384)
     p.add_argument("--threads", default="1,2,4,8,14")
+    native = p.add_mutually_exclusive_group()
+    native.add_argument("--cpu-ph", action="store_true", help="include native CPU measurements")
+    native.add_argument("--only-cpu-ph", action="store_true", help="run only the native CPU path")
+    p.add_argument("--sparse-books", type=int, help="v1 synthetic option count (native CPU only)")
     p.add_argument("--skip-gpu", action="store_true")
     p.add_argument("--out")
     return p
 
 
 def main(argv: list[str] | None = None) -> int:
-    a = parser().parse_args(argv)
+    p = parser()
+    a = p.parse_args(argv)
+    if a.group_msgs < 1:
+        p.error("--group-msgs must be positive")
     manifest, tape = open_tape(a.tape)
     midnight, symbols = day_start_ns(manifest["date"]), manifest["symbols"]
-    universe = len(symbols)
     payloads = PcapFrames.read(a.pcap, a.packets).payloads()
+    keys = ids = None
+    if a.sparse_books is not None:
+        from .sparse_fixture import option_packets
+
+        a.only_cpu_ph = True
+        payloads, keys, ids = option_packets(payloads, midnight, a.sparse_books)
+        symbols = range(a.sparse_books)
+        print(f"Synthetic v1: {len(symbols):,} option books, 150 s, 25 entries/packet")
+    universe = len(symbols)
     groups = groups_of(payloads, a.group_msgs)
     msgs = sum(packet_count(p) for p in payloads)
+    if not msgs:
+        p.error("no SBE entries to benchmark")
     staged = host_slots(payloads, groups)
     rows = []
 
-    def record(path, threads, stage, secs, bars_obj=None, count=msgs, packets=len(payloads)):
+    def record(
+        path, threads, stage, secs, bars_obj=None, count=msgs, packets=len(payloads), **extra
+    ):
         r = dict(path=path, threads=threads, stage=stage, seconds=round(secs, 3),
                  msgs_per_s=count / secs, packets_per_s=packets / secs)  # fmt: skip
         if bars_obj is not None:
             r["bars_closed"] = int(bars_obj.completed_bars)
+        r.update(extra)
         rows.append(r)
         print(f"{path:>6} {str(threads):>3} thr  {stage:<14} {secs:8.3f} s  "
               f"{r['msgs_per_s'] / 1e6:7.2f} M entries/s  {r['packets_per_s']:>10,.0f} pkts/s", flush=True)  # fmt: skip
 
     print(f"{len(payloads):,} packets, {msgs:,} SBE entries, {len(groups)} groups", flush=True)
-    for bars in (False, True):
-        stage = "decode+bars" if bars else "decode"
-        secs, qb = run_python(payloads, groups, midnight, universe, symbols, bars)
-        record("python", 1, stage, secs, qb)
-        for t in (int(x) for x in a.threads.split(",")):
-            secs, qb = run_cpu(staged, groups, midnight, universe, symbols, t, bars)
-            record("cpu", t, stage, secs, qb)
+    threads = [int(x) for x in a.threads.split(",")]
+    if a.cpu_ph or a.only_cpu_ph:
+        for t in threads:
+            run_native(staged, groups, midnight, symbols, t, keys, ids, msgs, record)
+    if not a.only_cpu_ph:
+        for bars in (False, True):
+            stage = "decode+bars" if bars else "decode"
+            secs, qb = run_python(payloads, groups, midnight, universe, symbols, bars)
+            record("python", 1, stage, secs, qb)
+            for t in threads:
+                secs, qb = run_cpu(staged, groups, midnight, universe, symbols, t, bars)
+                record("cpu", t, stage, secs, qb)
+            if not a.skip_gpu:
+                secs, gb = run_gpu(staged, groups, midnight, universe, symbols, bars)
+                record("gpu", "-", stage, secs, gb)
+        # Encode the tape's first messages in blocks of the same size as the groups.
+        source = np.asarray(tape[: min(msgs, len(tape))])
+        blocks = [
+            (i, min(i + a.group_msgs, len(source))) for i in range(0, len(source), a.group_msgs)
+        ]
+        packets = sum(-(-(b - a_) // MAX_PACKET_EVENTS) for a_, b in blocks)
+        secs = run_encode_python(source, blocks, midnight)
+        record("python", 1, "encode", secs, None, len(source), packets)
         if not a.skip_gpu:
-            secs, gb = run_gpu(staged, groups, midnight, universe, symbols, bars)
-            record("gpu", "-", stage, secs, gb)
-    # Encode: the tape's first `msgs` observations in blocks of the same size as the groups.
-    source = np.asarray(tape[: min(msgs, len(tape))])
-    blocks = [(i, min(i + a.group_msgs, len(source))) for i in range(0, len(source), a.group_msgs)]
-    packets = sum(-(-(b - a_) // MAX_PACKET_EVENTS) for a_, b in blocks)
-    record(
-        "python",
-        1,
-        "encode",
-        run_encode_python(source, blocks, midnight),
-        None,
-        len(source),
-        packets,
-    )
-    if not a.skip_gpu:
-        record(
-            "gpu",
-            "-",
-            "encode",
-            run_encode_gpu(source, blocks, midnight),
-            None,
-            len(source),
-            packets,
-        )
+            secs = run_encode_gpu(source, blocks, midnight)
+            record("gpu", "-", "encode", secs, None, len(source), packets)
     report = dict(packets=len(payloads), messages=msgs, groups=len(groups), cpu=platform.processor()
                   or platform.machine(), rows=rows)  # fmt: skip
+    if a.cpu_ph or a.only_cpu_ph:
+        report.update(
+            universe=universe, group_msgs=a.group_msgs, profile="v0" if keys is None else "v1"
+        )
+        if keys is not None:
+            report.update(synthetic_seconds=150, routes_checked=msgs)
     if a.out:
         with open(a.out, "w") as f:
             json.dump(report, f, indent=2)

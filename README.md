@@ -14,6 +14,9 @@ a Holoscan application.
 Market data → Decode → Quote bars → Rolling risk → Dashboard or benchmark report
 ```
 
+The [optional native backends](#optional-native-backends) add parallel CPU replay
+and a separate SBE v1 wire benchmark for UDP and RoCEv2 UD.
+
 ## What you can run
 
 | Application | Use it to |
@@ -152,6 +155,33 @@ from holoscan.finance.operators import QuoteBarsOp, RollingRiskOp
 The [operator catalog](operators/README.md) describes their inputs and settings, and the
 [architecture guide](docs/ARCHITECTURE.md) explains how the examples connect them.
 Installing the module does not install the Holoscan SDK.
+
+## Optional native backends
+
+The default build stages Python only. Enable either backend independently or
+build both against one Python interpreter. The [CPU backend](docs/NATIVE_CPU.md)
+uses PerfectHash OnlineCore, OpenMP and a C++17 compiler. The [wire benchmark](docs/WIRE_INGEST.md)
+requires CUDA and the matching PerfectHash CUDA library and source. It supports
+Linux UDP and, with rdma-core, ConnectX RoCEv2 UD.
+
+For a combined build, set `PH_PREFIX` to the PerfectHash installation with both
+libraries, `PH_SOURCE` to its source tree and `SM` to the CUDA architecture.
+
+```bash
+cmake -S . -B build-native -DCMAKE_BUILD_TYPE=Release \
+    -DHOLOSCAN_FINANCE_NATIVE_CPU=ON -DHOLOSCAN_FINANCE_NATIVE_WIRE=ON \
+    -DWIRE_VERBS=ON -DCMAKE_CUDA_ARCHITECTURES="$SM" \
+    -DCMAKE_PREFIX_PATH="$PH_PREFIX" -DPERFECTHASH_SOURCE="$PH_SOURCE" \
+    -DPython3_EXECUTABLE="$(command -v python3)" \
+    -Dpybind11_DIR="$(python3 -m pybind11 --cmakedir)"
+cmake --build build-native -j8
+export PYTHONPATH="$PWD/build-native/python/lib${PYTHONPATH:+:$PYTHONPATH}"
+python3 -m pytest -o pythonpath=tests/python tests/python/test_native*.py tests/python/gpu/test_wire.py
+```
+
+Use `-DWIRE_VERBS=OFF` for UDP without RDMA libraries. Use separate build
+directories for different Python ABIs and backend selections. The wire
+module and `wire_verify` sit beside the staged package in `python/lib`.
 
 ## Develop and test
 

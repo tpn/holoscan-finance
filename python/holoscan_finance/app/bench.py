@@ -75,6 +75,7 @@ def bench_parser() -> argparse.ArgumentParser:
     g.add_argument("--ring-size", type=int, default=d.gpu_ring_size)
     g.add_argument("--gpu-device", type=int, default=0)
     cli.add_bar_flags(p)
+    cli.add_native_flags(p)
     g = p.add_argument_group("verification and load")
     g.add_argument(
         "--check",
@@ -119,6 +120,9 @@ def normalize_bench(args: argparse.Namespace) -> argparse.Namespace:
         usage_error("--loops must be at least 1: the bench is a finite run")
     if args.check and args.loops != 1:
         usage_error("--check needs --loops 1: the reference decodes the capture once")
+    cli.check_native_flags(args)
+    if args.cpu_native and not args.check:
+        usage_error("--cpu-native needs --check")
     if args.require_realtime and (args.check or args.pps == 0):
         usage_error("--require-realtime needs a paced run (--pps > 0) without --check")
     if not 0.001 <= args.interval <= 60:
@@ -310,7 +314,12 @@ class BenchContext:
             pairs["windows_right"],
             pairs["windows_compared"],
         )
-        ref = HostReference(self.directory.current, self.settings)
+        ref = HostReference(
+            self.directory.current,
+            self.settings,
+            native=self.args.cpu_native,
+            threads=self.args.native_threads,
+        )
         ref.feed(PcapFrames.read(self.args.pcap))
         reference = self.checker.compare_reference(ref, self.checker.left_windows)
         for name, want, have in (

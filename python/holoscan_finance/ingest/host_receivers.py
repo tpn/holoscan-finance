@@ -121,7 +121,13 @@ class _HostReceiver:
         except (ValueError, struct.error):
             stats.malformed_packets += 1
             return
-        self._accounting.observe_packet(session, seq, count, recv_ns)
+        self._admit(data, recv_ns, session, seq, count)
+
+    def _admit(
+        self, data: bytes, recv_ns: int, peer: tuple[str, int] | None, seq: int, count: int
+    ) -> None:
+        stats = self._stats
+        self._accounting.observe_packet(peer, seq, count, recv_ns)
         with stats.lock:
             if len(self._ring) < self._ring_size:
                 self._ring.append((data, recv_ns, count, peer))
@@ -133,7 +139,7 @@ class _HostReceiver:
 
 
 class UdpReceiver(_HostReceiver):
-    """Kernel UDP socket receive (thread ``udp-drain``; ``recvfrom`` releases the GIL)."""
+    """Kernel UDP socket receive via recvfrom or native recvmmsg in the drain thread."""
 
     _thread_name = "udp-drain"
     _error_prefix = "UDP RX failed"
@@ -148,12 +154,14 @@ class UdpReceiver(_HostReceiver):
         keep_alive: bool,
         recv_timeout_s: float,
         stats: IngestStats,
+        cpu_native: bool = False,
     ) -> None:
         super().__init__(
             ring_size=ring_size, keep_alive=keep_alive, recv_timeout_s=recv_timeout_s, stats=stats
         )
         self._address, self._recv_buf = (host, port), recv_buf
         self._sock: socket.socket | None = None
+        self._cpu_native = cpu_native
 
     def start(self) -> None:
         """Bind the socket (raises on a bind error) and start the drain thread, which
@@ -180,6 +188,9 @@ class UdpReceiver(_HostReceiver):
             self._sock = None
 
     def _receive(self) -> None:
+        if self._cpu_native:
+            self._receive_native()
+            return
         sock = self._sock
         last_rx = time.monotonic_ns()
         while not self._stop.is_set():
@@ -191,6 +202,23 @@ class UdpReceiver(_HostReceiver):
                 continue
             last_rx = time.monotonic_ns()
             self._enqueue(data, time.time_ns(), peer)
+
+    def _receive_native(self) -> None:
+        """One wall-clock receive stamp per burst, as for DAQIRI host bursts."""
+        from .._perfecthash_cpu import receive_udp
+
+        fd = self._sock.fileno()
+        last_rx = time.monotonic_ns()
+        while not self._stop.is_set():
+            recv_ns, malformed, packets = receive_udp(fd, int(_POLL_S * 1000))
+            if not packets and not malformed:
+                if not self._keep_alive and time.monotonic_ns() - last_rx > self._idle_ns:
+                    return
+                continue
+            last_rx = time.monotonic_ns()
+            self._stats.malformed_packets += malformed
+            for data, peer, seq, count in packets:
+                self._admit(data, recv_ns, peer, seq, count)
 
 
 class DaqiriHostReceiver(_HostReceiver):

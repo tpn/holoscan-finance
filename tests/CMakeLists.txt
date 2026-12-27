@@ -7,8 +7,12 @@
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
 function(finance_pytest tier markers)
+    if(HOLOSCAN_FINANCE_NATIVE_CPU)
+        # Keep pytest's source path from shadowing the staged extension.
+        set(path_override -o pythonpath=tests/python)
+    endif()
     add_test(NAME python.${tier}
-        COMMAND "${Python3_EXECUTABLE}" -m pytest -q -m "${markers}" tests/python
+        COMMAND "${Python3_EXECUTABLE}" -m pytest -q ${path_override} -m "${markers}" tests/python
         WORKING_DIRECTORY "${PROJECT_SOURCE_DIR}")
     # Prepend the staged build tree (it carries the holoscan.finance alias) and keep the
     # image's PYTHONPATH, where the SDK lives.

@@ -21,6 +21,7 @@ import numpy as np
 if TYPE_CHECKING:
     from ..equity.manifest import FeedDirectory
     from ..marketdata.gpu_bars import GpuReplayBatch
+    from ..marketdata.native_cpu import NativeBatch
     from ..marketdata.records import ReplayBatch
 
 
@@ -359,6 +360,18 @@ class CaptureTap:
                     [b.recv_wall_ns for b in run],
                 )
                 start = k
+
+    def record_native_batch(self, batch: NativeBatch) -> None:
+        """Count a decoded host group without constructing one Python object per packet."""
+        capture = self.capture
+        if capture is not None:
+            capture.record_packets(
+                batch.generation,
+                batch.events_per_packet,
+                batch.sequence,
+                batch.wire_count,
+                batch.packet_recv_ns,
+            )
 
     def record_gpu_batch(self, batch: GpuReplayBatch) -> None:
         """Count every packet of a device batch (host metadata only)."""

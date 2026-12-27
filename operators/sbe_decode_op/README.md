@@ -1,6 +1,6 @@
 # SbeDecodeOp
 
-The Python reference FIX SBE decoder of the host front ends. Each `PacketBatch` from
+By default the host front ends use the Python FIX SBE decoder. Each `PacketBatch` from
 `UdpPacketSourceOp` or `DaqiriPacketSourceOp` is decoded under the current feed directory into
 one `ReplayBatch` per accepted packet. This is the host reference decoder; the GPU front
 ends decode inside the source. Compare Python, compiled CPU and GPU implementations with
@@ -17,7 +17,7 @@ Processor: `holoscan_finance.equity.host_decoder.HostSbeDecoder`.
 | Port | Type | Notes |
 | --- | --- | --- |
 | `packets` (in) | `PacketBatch` | `items`: `(datagram, recv_wall_ns, wire_count, peer)` in receive order |
-| `events` (out) | `list[ReplayBatch]` | one batch per accepted packet; nothing is emitted when no packet was accepted |
+| `events` (out) | `list[ReplayBatch]` or `list[NativeBatch]` | one batch per accepted packet or one grouped native batch per input message, nothing is emitted when no packet was accepted |
 
 Contract: `OnEach(packets)`.
 
@@ -25,6 +25,8 @@ Contract: `OnEach(packets)`.
 
 | Param | Type | Default | Meaning |
 | --- | --- | --- | --- |
+| `cpu_native` | bool | `False` | Use the [native decoder](../../docs/NATIVE_CPU.md) with `QuoteBarsOp(backend="cpu-native")` |
+| `native_threads` | int | `1` | OpenMP workers for native decode |
 | `directory` | `Ref` | `Ref()` | `Ref(Knob[FeedDirectory])`, read once per batch right before decoding; empty: every packet is stale |
 | `stats` | `Ref` | `Ref()` | `Ref(IngestStats)`, normally the source's; private if empty |
 | `tap` | `Ref` | `Ref()` | `Ref(CaptureTap)`; an active capture records every decoded list |
@@ -39,7 +41,7 @@ Contract: `OnEach(packets)`.
 
 - In: `lossless(16)` from the host source; out: `lossless(16)` into `QuoteBarsOp(backend="cpu")`.
 - Lane: `ingest`, with the source and the bars, so no packet crosses a thread.
-- Threads, streams: none.
+- Native decoding uses an OpenMP team when `native_threads` exceeds one.
 
 ## Telemetry
 

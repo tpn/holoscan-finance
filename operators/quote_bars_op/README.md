@@ -1,6 +1,6 @@
 # QuoteBarsOp
 
-Event-time quote bars, on the GPU or with NumPy. The operator keeps each instrument's last
+Event-time quote bars, on the GPU, with NumPy or with [native CPU workers](../../docs/NATIVE_CPU.md). The operator keeps each instrument's last
 valid quote midpoint, last trade and volume, and closes a bar every `bar_seconds` of market
 time with one log return per instrument. After a bar closes it emits the rolling window of
 returns.
@@ -23,7 +23,7 @@ Processor: `holoscan_finance.marketdata.bar_builder.BarBuilder`.
 
 | Port | Type | Notes |
 | --- | --- | --- |
-| `events` (in) | `list[GpuReplayBatch]` (GPU sources) or `list[ReplayBatch]` (`SbeDecodeOp`) | |
+| `events` (in) | `list[GpuReplayBatch]` (GPU sources) or `list[ReplayBatch]` / `list[NativeBatch]` (`SbeDecodeOp`) | |
 | `window` (out) | `BarWindow` | declared only with `emit_windows`; `parts` (per-bar return vectors, CuPy on the gpu backend), `times`, `generation`, `completed_bars`, `recv_ns`; `rows` is stacked by the consumer |
 
 Contract: `OnEach(events)`.
@@ -32,7 +32,8 @@ Contract: `OnEach(events)`.
 
 | Param | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `backend` | str | `"gpu"` | `gpu` or `cpu` |
+| `backend` | str | `"gpu"` | `gpu`, `cpu` or `cpu-native` (also accepts grouped native events) |
+| `native_threads` | int | `1` | OpenMP workers for `cpu-native` |
 | `bar_seconds`, `window_seconds` | int | `5`, `300` | bar length and rolling window |
 | `stale_seconds` | int | `30` | a quote older than this gives no mark at the bar close |
 | `min_bars` | int | `20` | returns needed before the first window |

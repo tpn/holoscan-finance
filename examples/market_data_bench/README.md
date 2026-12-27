@@ -91,6 +91,7 @@ python3 examples/market_data_bench/market_data_bench.py \
 | `--batch-messages`, `--ring-size`, `--gpu-device` | the GPUDirect defaults (`IngestDefaults`: 131,072-message batches, a 1,048,576-slot ring; device 0) |
 | `--bar-seconds` ... `--max-spread-bps` | the bar settings, as in `equity_analytics` |
 | `--check`, `--risk {none,gpu}`, `--interval` (0.05) | verification; the risk lane and its minimum interval. The risk latency in the report includes the wait for the interval (up to one 20 ms burst with the default); `--interval 0.005` analyzes every burst's newest window and times the pipeline alone |
+| `--cpu-native`, `--native-threads N` | use [native CPU bars and host replay](../../docs/NATIVE_CPU.md) with `--check` |
 | `--ingest-cpus`, `--ingest-busy-poll` | placement of the ingest lane |
 | `--report PATH`, `--timeout-s` (1800) | the report file; fail if not drained by then |
 | `--plan-only`, `--plan-json PATH` | compile and check only |

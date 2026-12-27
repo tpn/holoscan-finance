@@ -31,6 +31,28 @@ def add_bar_flags(p: argparse.ArgumentParser) -> None:
     g.add_argument("--max-spread-bps", type=float, default=d.max_spread_bps)
 
 
+def add_native_flags(p: argparse.ArgumentParser) -> None:
+    g = p.add_argument_group("host acceleration")
+    g.add_argument(
+        "--cpu-native",
+        action="store_true",
+        help="use the optional PerfectHash CPU extension for host decode and quote bars",
+    )
+    g.add_argument("--native-threads", type=int, default=1, help="CPU workers per native stage")
+
+
+def check_native_flags(args: argparse.Namespace) -> None:
+    if not 1 <= args.native_threads <= 256:
+        usage_error("--native-threads must be within 1-256")
+    if args.cpu_native and not args.plan_only:
+        try:
+            from .. import _perfecthash_cpu  # noqa: F401
+        except ImportError as exc:
+            usage_error(f"--cpu-native requires FINANCE_PERFECTHASH_CPU=ON ({exc})")
+    if not args.cpu_native and args.native_threads != 1:
+        usage_error("--native-threads needs --cpu-native")
+
+
 def add_placement_flags(p: argparse.ArgumentParser) -> None:
     g = p.add_argument_group("placement")
     g.add_argument(
@@ -139,6 +161,7 @@ def equity_analytics_parser() -> argparse.ArgumentParser:
     )
 
     add_bar_flags(p)
+    add_native_flags(p)
 
     g = p.add_argument_group("analytics")
     g.add_argument("--analytics-backend", choices=("compare", "cpu", "gpu"), default="compare")
@@ -208,6 +231,9 @@ def bar_settings(args: argparse.Namespace) -> BarSettings:
 def normalize(args: argparse.Namespace) -> argparse.Namespace:
     """Front-end defaults and cross-flag checks (exit 2 when rejected)."""
     gpu_front_end = args.ingest in GPU_INGEST_MODES
+    check_native_flags(args)
+    if gpu_front_end and args.cpu_native:
+        usage_error("--cpu-native needs --ingest udp or daqiri-host")
     defaults = IngestDefaults()
     if args.batch_messages is None:
         gpu, host = defaults.gpu_batch_messages, defaults.host_batch_messages
