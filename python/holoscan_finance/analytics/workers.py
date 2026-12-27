@@ -1,8 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Spawn-worker functions: the CPU comparator and the separate-process GPU worker.
+"""One persistent CPU or GPU engine per worker thread or spawned process.
 
-``cpu_window`` and ``gpu_window`` each keep one persistent incremental engine per process,
+``cpu_window`` and ``gpu_window`` each keep one persistent incremental engine per worker,
 reset on a new generation, so a worker pays the full rebuild only on a new generation. Each
 keeps the window it analyzed last, so a caller may send only the new bars of a window that
 slides from it (``WindowUnknown`` asks for the full window); the engine then copies in only
@@ -12,29 +12,34 @@ The CPU worker tunes its BLAS thread count over {1, 2, 4, 8, all} once per unive
 timed in a second pass; the work is a rank-k update of the whole ``(N+1) x (N+1)`` matrix,
 so it does not depend on the returns). It keeps the fewest threads within ``TUNE_MARGIN``
 of the fastest: extra threads that do not clearly pay cost far more once the pipeline's own
-threads compete for the cores. The tuned limit stays in force for the process, so a window
-pays no thread-pool calls.
-The callers send ``tune_cpu`` when a manifest announces the universe, before its first
-window (in their ``start`` when the universe is known before the graph runs);
-``cpu_window`` tunes itself only for a width it was not tuned for (the separate-runs
-CPU/GPU method, docs/METHODOLOGY.md). Workers run in spawned processes so BLAS
-and CUDA work never holds the pipeline's GIL (in-process, 30% decoder duty added 45% to the
-engine time); ``start_worker_pool`` starts one before data flows. Its initializer leaves
-SIGINT and SIGTERM to the parent, pins the worker (``pin_worker``) and ends it with the
-parent.
+threads compete for the cores. The limit stays in force in a dedicated process. In the application process
+BLAS settings are global, so CPU worker calls serialize and restore the prior limits.
+
+RiskWorker selects a thread when the GIL is off. With the GIL on, a spawned process
+isolates analytics from decode stalls (30% decoder duty added 45% to the engine time).
+Only the spawned initializer changes signal handlers and pins the whole process.
 """
 
 from __future__ import annotations
 
+import functools
 import logging
 import multiprocessing
 import os
 import signal
+import sys
 import threading
 import time
 from collections.abc import Sequence
-from concurrent.futures import BrokenExecutor, Future, ProcessPoolExecutor
+from concurrent.futures import (
+    BrokenExecutor,
+    Executor,
+    Future,
+    ProcessPoolExecutor,
+    ThreadPoolExecutor,
+)
 from concurrent.futures import wait as futures_wait
+from typing import Literal
 
 import numpy as np
 
@@ -43,10 +48,16 @@ from ..marketdata.covariance import CovarianceEngine, gpu_name, slide
 
 __all__ = [
     "ARRAY_KEYS",
+    "WORKER_MODES",
+    "RiskWorker",
+    "WorkerMode",
+    "is_free_threaded_runtime",
+    "resolve_worker_mode",
     "UniverseTuning",
     "WindowUnknown",
     "cpu_window",
     "gpu_window",
+    "gpu_parts",
     "pin_worker",
     "ping",
     "reset",
@@ -63,6 +74,23 @@ TUNE_SLIDES = 8  # one-bar slides timed per thread count; the first two warm up
 
 # Result vectors returned as NumPy arrays with ``arrays=True`` (cheaper to pickle).
 ARRAY_KEYS = ("eligible_indices", "annual_vol", "heatmap_indices", "heatmap", "covariance_probes")
+
+
+WorkerMode = Literal["auto", "process", "thread"]
+WORKER_MODES = ("auto", "process", "thread")
+
+
+def is_free_threaded_runtime() -> bool:
+    """Check the running interpreter, including a free-threaded build with the GIL on."""
+    return getattr(sys, "_is_gil_enabled", lambda: True)() is False
+
+
+def resolve_worker_mode(mode: WorkerMode) -> Literal["process", "thread"]:
+    if mode == "auto":
+        return "thread" if is_free_threaded_runtime() else "process"
+    if mode not in WORKER_MODES:
+        raise ValueError(f"worker_mode must be one of {WORKER_MODES}")
+    return mode
 
 
 class WindowUnknown(LookupError):
@@ -109,6 +137,7 @@ def _init_worker(cpus: Sequence[int], gpu_device: int | None = None) -> None:
     worker that ignores SIGTERM must not outlive its parent, so a daemon thread exits it when
     the parent's end of the spawn pipe closes (also after a SIGKILL).
     """
+    _state.spawned = True
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     pin_worker(cpus)
@@ -128,18 +157,113 @@ def _exit_with_parent(parent: multiprocessing.process.BaseProcess) -> None:
     os._exit(1)
 
 
-_cpu_engine = None
-_cpu_generation = None
-_cpu_threads = None
-_cpu_tuned_bars = 0
-_cpu_tuned_width = None  # the universe width the thread limit was tuned for
-_cpu_tunings = 0  # tunings in this process
-_cpu_thread_trials = None
-_cpu_blas = None  # the worker's BLAS libraries, read once at tuning
-_cpu_limits = None  # the tuned BLAS thread limit, in force until the next tuning
+def _init_thread(cpus: Sequence[int], gpu_device: int | None) -> None:
+    if cpus and hasattr(os, "sched_setaffinity"):
+        os.sched_setaffinity(0, cpus)  # calling thread only
+    if gpu_device is not None:
+        import cupy as cp
+
+        from ..marketdata.warmup import warm_risk_kernels
+
+        cp.cuda.Device(gpu_device).use()
+        warm_risk_kernels(gpu_device)
 
 
-_windows: dict[str, tuple[int, np.ndarray, tuple]] = {}  # engine -> generation, times, rows
+def snapshot(array) -> np.ndarray:
+    """Borrow immutable host data, detach mutable data before asynchronous submission."""
+    if isinstance(array, np.ndarray) and not array.flags.writeable:
+        return array
+    owned = np.array(array, copy=True)
+    owned.flags.writeable = False
+    return owned
+
+
+class RiskWorker(Executor):
+    """One prestarted executor with persistent window state.
+
+    Submit host arrays to cpu_window/gpu_window. Read-only arrays must stay immutable,
+    including their base storage. Threads share these arrays directly. Mutable arrays
+    are copied here, before either a worker thread or a pickle feeder can read them.
+    """
+
+    def __init__(
+        self,
+        worker_cpus: Sequence[int] = (),
+        *,
+        gpu_device: int | None = None,
+        worker_mode: WorkerMode = "auto",
+    ) -> None:
+        self.mode = resolve_worker_mode(worker_mode)
+        if self.mode == "process":
+            self._executor = start_worker_pool(worker_cpus, gpu_device=gpu_device)
+        else:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="hf-risk",
+                initializer=_init_thread,
+                initargs=(tuple(worker_cpus), gpu_device),
+            )
+            try:
+                self._executor.submit(ping).result()
+            except BaseException:
+                self._executor.shutdown(wait=False, cancel_futures=True)
+                raise
+
+    def submit(self, fn, /, *args, **kwargs) -> Future:
+        if fn is cpu_window or fn is gpu_window:
+            args = list(args)
+            for i, name in enumerate(("rows", "times")):
+                if i < len(args):
+                    args[i] = snapshot(args[i])
+                elif name in kwargs:
+                    kwargs[name] = snapshot(kwargs[name])
+        return self._executor.submit(fn, *args, **kwargs)
+
+    def shutdown(self, wait=True, *, cancel_futures=False) -> None:
+        self._executor.shutdown(wait=wait, cancel_futures=cancel_futures)
+
+
+class _State(threading.local):
+    """Each single-thread executor owns its engines, tuning and incremental row cache."""
+
+    spawned = False
+
+    def __init__(self):
+        self.clear()
+
+    def clear(self):
+        self.windows: dict[str, tuple[int, np.ndarray, tuple]] = {}
+        self.cpu_engine = self.cpu_generation = self.cpu_threads = None
+        self.cpu_tuned_bars = self.cpu_tunings = 0
+        self.cpu_tuned_width = self.cpu_thread_trials = None
+        self.cpu_blas = self.cpu_limits = self.controller = None
+        self.gpu_engine = self.gpu_generation = None
+
+
+_state = _State()
+_blas_lock = threading.Lock()
+
+
+def _scoped_blas(fn):
+    """Keep process-global BLAS changes scoped to one in-process CPU job."""
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        if _state.spawned:
+            return fn(*args, **kwargs)
+        with _blas_lock:
+            try:
+                if _state.controller is not None:
+                    _state.cpu_limits = _state.controller.limit(
+                        limits=_state.cpu_threads, user_api="blas"
+                    )
+                return fn(*args, **kwargs)
+            finally:
+                if _state.cpu_limits is not None:
+                    _state.cpu_limits.restore_original_limits()
+                    _state.cpu_limits = None
+
+    return run
 
 
 def _window(kind: str, rows, times, generation) -> tuple:
@@ -149,12 +273,12 @@ def _window(kind: str, rows, times, generation) -> tuple:
     if len(rows) == len(times):
         parts = tuple(np.asarray(rows, dtype=np.float64))
     else:
-        known = _windows.get(kind)
+        known = _state.windows.get(kind)
         step = slide(known[1], times) if known is not None and known[0] == generation else None
         if step is None or step[1] != len(rows):
             raise WindowUnknown(f"{kind} worker holds no window that {len(rows)} new bars extend")
         parts = known[2][step[0] :] + tuple(np.asarray(rows, dtype=np.float64))
-    _windows[kind] = (generation, times, parts)
+    _state.windows[kind] = (generation, times, parts)
     return parts
 
 
@@ -165,6 +289,7 @@ def _arrays(result: dict, arrays: bool) -> dict:
     return result
 
 
+@_scoped_blas
 def tune_cpu(width, full_window_bars=60, bar_seconds=5, threads=0) -> dict:
     """Tune this worker's BLAS thread limit for ``width`` instruments ahead of the universe's
     first window: the median steady one-bar slide of a ``full_window_bars`` window of
@@ -174,19 +299,19 @@ def tune_cpu(width, full_window_bars=60, bar_seconds=5, threads=0) -> dict:
     started = time.perf_counter()
     _tune(int(width), int(full_window_bars), bar_seconds, threads)
     return dict(
-        width=_cpu_tuned_width,
-        threads=_cpu_threads,
-        cpu_thread_trials_ms=_cpu_thread_trials,
-        cpu_tuned_bars=_cpu_tuned_bars,
-        cpu_tunings=_cpu_tunings,
+        width=_state.cpu_tuned_width,
+        threads=_state.cpu_threads,
+        cpu_thread_trials_ms=dict(_state.cpu_thread_trials),
+        cpu_tuned_bars=_state.cpu_tuned_bars,
+        cpu_tunings=_state.cpu_tunings,
         seconds=time.perf_counter() - started,
     )
 
 
 def _tune(width: int, bars: int, bar_seconds, threads: int) -> None:
-    global _cpu_threads, _cpu_tuned_bars, _cpu_tuned_width, _cpu_tunings, _cpu_thread_trials
-    global _cpu_blas, _cpu_limits
-    from threadpoolctl import threadpool_info, threadpool_limits
+    # Load SciPy's BLAS before threadpoolctl enumerates libraries on the first call.
+    import scipy.linalg.blas  # noqa: F401
+    from threadpoolctl import ThreadpoolController, threadpool_info, threadpool_limits
 
     available = (
         len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
@@ -217,21 +342,22 @@ def _tune(width: int, bars: int, bar_seconds, threads: int) -> None:
                 ]
                 timings[nt] = float(np.median(slides[2:]))
     fastest = min(timings.values())
-    _cpu_threads = min(nt for nt, ms in timings.items() if ms <= (1 + TUNE_MARGIN) * fastest)
-    _cpu_tuned_bars, _cpu_tuned_width, _cpu_thread_trials = bars, width, timings
-    _cpu_tunings += 1
-    _cpu_blas = [
+    _state.cpu_threads = min(nt for nt, ms in timings.items() if ms <= (1 + TUNE_MARGIN) * fastest)
+    _state.cpu_tuned_bars, _state.cpu_tuned_width, _state.cpu_thread_trials = bars, width, timings
+    _state.cpu_tunings += 1
+    _state.controller = ThreadpoolController()
+    _state.cpu_blas = [
         {"name": p["internal_api"], "version": p["version"]}
         for p in threadpool_info()
         if p["user_api"] == "blas"
     ]
-    if _cpu_limits is not None:
-        _cpu_limits.restore_original_limits()
-    _cpu_limits = threadpool_limits(limits=_cpu_threads, user_api="blas")
+    if _state.cpu_limits is not None:
+        _state.cpu_limits.restore_original_limits()
+    _state.cpu_limits = threadpool_limits(limits=_state.cpu_threads, user_api="blas")
 
 
 class UniverseTuning:
-    """A spawned CPU worker's ``tune_cpu``, once per universe width, for the parent that
+    """A CPU worker's ``tune_cpu``, once per universe width, for the parent that
     owns the worker (``RollingRisk``, ``CpuCrossCheck``): ``submit`` while the worker is
     idle, then ``collect`` before the next window goes out."""
 
@@ -250,7 +376,7 @@ class UniverseTuning:
         """A tuning is in flight or not collected yet."""
         return self._future is not None
 
-    def submit(self, pool: ProcessPoolExecutor, width: int) -> None:
+    def submit(self, pool: Executor, width: int) -> None:
         """Tune the (idle) worker for ``width`` instruments, unless it is tuned for that
         width already or a tuning is in flight."""
         if width == self._width or self._future is not None:
@@ -289,75 +415,79 @@ class UniverseTuning:
         return True
 
 
+@_scoped_blas
 def cpu_window(
     rows, times, generation, bar_seconds, threads=0, full_window_bars=60, *, arrays=False
 ):
-    """Spawned worker with persistent incremental state and a tuned BLAS thread count.
+    """CPU worker with persistent incremental state and a tuned BLAS thread count.
     ``rows``: the window, or only its new bars (see the module docstring);
     ``full_window_bars``: the full window's length (the engine's workspaces hold it, and the
     tuning times it); ``arrays``: return the ``ARRAY_KEYS`` vectors as NumPy arrays. A width
     ``tune_cpu`` did not tune for is tuned here first (``cpu_tunings`` counts them)."""
-    global _cpu_engine, _cpu_generation
 
     parts = _window("cpu", rows, times, generation)
     width = len(parts[0])
-    if _cpu_threads is None or (not threads and _cpu_tuned_width != width):
+    if _state.cpu_threads is None or (not threads and _state.cpu_tuned_width != width):
         _tune(width, full_window_bars, bar_seconds, threads)
-    if _cpu_engine is None:
-        _cpu_engine = CovarianceEngine(bar_seconds=bar_seconds, window_bars=full_window_bars)
-    if generation != _cpu_generation:
-        if _cpu_engine.width != width:
-            _cpu_engine.update(None, times, parts=parts)  # allocates the workspaces: untimed
-        _cpu_engine.reset()
-        _cpu_generation = generation
-    result = _arrays(_cpu_engine.update(None, times, parts=parts), arrays)
-    result["threads"] = _cpu_threads
-    result["cpu_thread_trials_ms"] = _cpu_thread_trials
-    result["cpu_tuned_bars"] = _cpu_tuned_bars
-    result["cpu_tunings"] = _cpu_tunings
+    if _state.cpu_engine is None:
+        _state.cpu_engine = CovarianceEngine(bar_seconds=bar_seconds, window_bars=full_window_bars)
+    if generation != _state.cpu_generation:
+        if _state.cpu_engine.width != width:
+            _state.cpu_engine.update(None, times, parts=parts)  # allocates the workspaces: untimed
+        _state.cpu_engine.reset()
+        _state.cpu_generation = generation
+    result = _arrays(_state.cpu_engine.update(None, times, parts=parts), arrays)
+    result["threads"] = _state.cpu_threads
+    result["cpu_thread_trials_ms"] = dict(_state.cpu_thread_trials)
+    result["cpu_tuned_bars"] = _state.cpu_tuned_bars
+    result["cpu_tunings"] = _state.cpu_tunings
     result["cpu_affinity"] = (
         sorted(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else None
     )
-    result["blas"] = _cpu_blas
+    result["blas"] = [dict(lib) for lib in _state.cpu_blas]
     result["finished_wall_ns"] = time.time_ns()
     return result
 
 
 def reset() -> None:
-    """Forget this process's engines and BLAS tuning (benchmarks and tests run several
-    universes in one process)."""
-    global _cpu_engine, _cpu_generation, _cpu_threads, _cpu_tuned_bars, _cpu_thread_trials
-    global _cpu_blas, _cpu_limits, _cpu_tuned_width, _cpu_tunings, _gpu_engine, _gpu_generation
-    if _cpu_limits is not None:
-        _cpu_limits.restore_original_limits()
-    _cpu_engine = _cpu_generation = _cpu_threads = _cpu_thread_trials = None
-    _cpu_blas = _cpu_limits = _cpu_tuned_width = None
-    _cpu_tuned_bars = _cpu_tunings = 0
-    _gpu_engine = _gpu_generation = None
-    _windows.clear()
-
-
-_gpu_engine = None
-_gpu_generation = None
+    """Forget this worker's engines and tuning."""
+    if _state.cpu_limits is not None:
+        _state.cpu_limits.restore_original_limits()
+    _state.clear()
 
 
 def gpu_window(rows, times, generation, bar_seconds, device=0, window_bars=None, *, arrays=False):
-    """Persistent CUDA worker, isolated from the network decoder's Python GIL. One engine
-    per process, reset on a new generation; the first window of a universe allocates the
+    """Persistent CUDA worker, with one private non-blocking stream per engine
+    per worker, reset on a new generation; the first window of a universe allocates the
     workspaces (for ``window_bars``-bar windows) and the CUDA graphs, and runs once untimed.
     ``rows`` and ``arrays`` as for ``cpu_window``."""
-    global _gpu_engine, _gpu_generation
     parts = _window("gpu", rows, times, generation)
-    if _gpu_engine is None:
-        _gpu_engine = CovarianceEngine(
+    return gpu_parts(parts, times, generation, bar_seconds, device, window_bars, arrays=arrays)
+
+
+def gpu_parts(parts, times, generation, bar_seconds, device, window_bars, *, arrays=False):
+    """Run on immutable host vectors or completed device vectors on the worker's GPU.
+
+    QuoteBarsOp synchronizes its producer stream before publishing the device window.
+    Keep the parts alive through the engine's private stream synchronization.
+    """
+    import cupy as cp
+
+    cp.cuda.Device(device).use()
+    if not isinstance(parts[0], np.ndarray) and any(p.device.id != device for p in parts):
+        raise ValueError("GPU window and worker must use the same device")
+    if _state.gpu_engine is not None and _state.gpu_engine.gpu_device != device:
+        raise ValueError("a GPU worker is bound to one device")
+    if _state.gpu_engine is None:
+        _state.gpu_engine = CovarianceEngine(
             "gpu", bar_seconds=bar_seconds, gpu_device=device, window_bars=window_bars
         )
-    if generation != _gpu_generation:
-        if _gpu_engine.width != len(parts[0]):
-            _gpu_engine.update(None, times, parts=parts)
-        _gpu_engine.reset()
-        _gpu_generation = generation
-    result = _arrays(_gpu_engine.update(None, times, parts=parts), arrays)
-    result["gpu_name"] = gpu_name(_gpu_engine.xp, device)
+    if generation != _state.gpu_generation:
+        if _state.gpu_engine.width != len(parts[0]):
+            _state.gpu_engine.update(None, times, parts=parts)
+        _state.gpu_engine.reset()
+        _state.gpu_generation = generation
+    result = _arrays(_state.gpu_engine.update(None, times, parts=parts), arrays)
+    result["gpu_name"] = gpu_name(_state.gpu_engine.xp, device)
     result["finished_wall_ns"] = time.time_ns()
     return result

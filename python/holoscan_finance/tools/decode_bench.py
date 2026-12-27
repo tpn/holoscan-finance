@@ -39,6 +39,7 @@ from ..marketdata.framing import PcapFrames
 from ..marketdata.records import EVENT_DTYPE, ReplayBatch, combine_batches
 from ..marketdata.sbe_codec import packet_count
 from ..settings import BarSettings
+from ..telemetry.stalls import runtime_info
 
 if TYPE_CHECKING:
     from ..marketdata.gpu_bars import GpuQuoteBars
@@ -257,8 +258,14 @@ def main(argv: list[str] | None = None) -> int:
             len(source),
             packets,
         )
-    report = dict(packets=len(payloads), messages=msgs, groups=len(groups), cpu=platform.processor()
-                  or platform.machine(), rows=rows)  # fmt: skip
+    report = dict(
+        packets=len(payloads),
+        messages=msgs,
+        groups=len(groups),
+        cpu=platform.processor() or platform.machine(),
+        rows=rows,
+        **runtime_info(),
+    )
     if a.out:
         with open(a.out, "w") as f:
             json.dump(report, f, indent=2)

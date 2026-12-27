@@ -28,6 +28,7 @@ from ..marketdata.framing import PcapFrames
 from ..ref import Knob
 from ..settings import BarSettings, IngestDefaults
 from ..telemetry.capture import CaptureTap, percentiles
+from ..telemetry.stalls import runtime_info
 from ..telemetry.stats import BarsStats, IngestStats, RiskStats
 from ..validation.checkers import BarsChecker, Gates, bench_verdict, final_state_equal
 from ..validation.compare import HostReference
@@ -83,6 +84,7 @@ def bench_parser() -> argparse.ArgumentParser:
         "compare every closed bar with a host decode of the capture",
     )
     g.add_argument("--risk", choices=("none", "gpu"), default="none", help="add the GPU risk lane")
+    cli.add_worker_mode(g)
     g.add_argument(
         "--interval", type=float, default=d.interval_s, help="minimum seconds between risk runs"
     )
@@ -234,7 +236,7 @@ class BenchContext:
         return {
             "termination": self.status.termination,
             "stop_reason": self.stop_reason,
-            "config": {k: v for k, v in vars(a).items() if k != "gates"},
+            "config": {k: v for k, v in vars(a).items() if k != "gates"} | runtime_info(),
             "packets": ing.packets,
             "received_messages": ing.received_messages,
             "messages": ing.messages,
@@ -294,6 +296,7 @@ class BenchContext:
         r = self.risk_stats
         latency = percentiles(list(self.results.latencies_ms))
         return {
+            "worker_mode": r.worker_mode,
             "analyzed": r.analyzed,
             "windows_superseded": r.windows_superseded,
             "late_activations": r.late_activations,

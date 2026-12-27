@@ -3,10 +3,10 @@
 """Host-memory receivers behind ``UdpPacketSourceOp`` and ``DaqiriPacketSourceOp``.
 
 A drain thread copies every datagram into a ring of ``ring_size`` packets after only a
-header peek (``ReceiveAccounting.observe_packet``), so decode load can never make the
-kernel or the NIC drop packets; overload is counted as ``ring_dropped`` instead. The
-source's lane takes ``PacketBatch``es of up to ``batch_size`` messages out of the ring, and
-``SbeDecodeOp`` decodes them. These are the front ends of the host (CPU) path.
+header peek. Overload after the receive is counted as ``ring_dropped`` separately from
+sequence gaps due to kernel or NIC drops. The source's lane takes ``PacketBatch``es of up
+to ``batch_size`` messages out of the ring, and ``SbeDecodeOp`` decodes them. These are the
+front ends of the host (CPU) path.
 """
 
 from __future__ import annotations
@@ -46,6 +46,7 @@ class _HostReceiver:
         self._ring: deque[tuple] = deque()  # (datagram, recv_ns, count, peer), under stats.lock
         self._ring_size = ring_size
         self._keep_alive, self._idle_ns = keep_alive, int(recv_timeout_s * 1e9)
+        self._lifecycle = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._ended = False
@@ -55,7 +56,8 @@ class _HostReceiver:
     def eof(self) -> bool:
         """The drain ended (``keep_alive`` off: ``recv_timeout_s`` of silence) and the ring is
         empty."""
-        return self._ended and not self._ring
+        with self._stats.lock:
+            return self._ended and not self._ring
 
     def poll(self, max_messages: int) -> PacketBatch | None:
         """The oldest packets in the ring, up to ``max_messages`` messages (at least one
@@ -68,37 +70,63 @@ class _HostReceiver:
                 item = self._ring.popleft()
                 msgs += item[2]
                 items.append(item)
+            if not items:
+                return None
             stats.ring_packets -= len(items)
             stats.ring_msgs -= msgs
-        if not items:
-            return None
-        self._batches += 1
-        return PacketBatch(tuple(items), msgs, self._batches - 1)
+            index = self._batches
+            self._batches += 1
+        return PacketBatch(tuple(items), msgs, index)
 
     def probe(self) -> SourceProbe:
         stats = self._stats
+
+        def alive() -> bool:
+            # The drain can have published EOF while its Thread is still unwinding.
+            with stats.lock:
+                return self._thread is not None and not self._ended
 
         def queued() -> int:
             with stats.lock:
                 return stats.ring_packets
 
         return SourceProbe(
-            alive=lambda: self._thread is not None and self._thread.is_alive(),
+            alive=alive,
             pending=queued,
-            ring_peak=lambda: stats.ring_peak_local,
+            ring_peak=stats.local_peak,
             reset_peak=lambda: None,  # reset_stalls() zeroes ring_peak_local itself
         )
 
+    def start(self) -> None:
+        """Open the receiver and start its sole drain thread."""
+        with self._lifecycle:
+            if self._thread is not None:
+                raise RuntimeError("receiver already started")
+            self._open()
+
+    def stop(self) -> None:
+        """Close resources only after the drain has stopped using them."""
+        with self._lifecycle:
+            self._join()
+            self._close()
+
     def _start_thread(self) -> None:
         self._stop.clear()
-        self._ended = False
-        self._thread = threading.Thread(target=self._run, name=self._thread_name, daemon=True)
-        self._thread.start()
+        with self._stats.lock:
+            self._ended = False
+        thread = threading.Thread(target=self._run, name=self._thread_name, daemon=True)
+        thread.start()
+        with self._stats.lock:
+            self._thread = thread
 
     def _join(self) -> None:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
+            if self._thread.is_alive():
+                raise RuntimeError(f"{self._thread_name} did not stop within 2 s")
+            with self._stats.lock:
+                self._thread = None
 
     def _run(self) -> None:
         try:
@@ -108,7 +136,14 @@ class _HostReceiver:
                 self._stats.error = f"{self._error_prefix}: {exc}"
                 logger.exception(self._stats.error)
         finally:
-            self._ended = True
+            with self._stats.lock:
+                self._ended = True
+
+    def _open(self) -> None:
+        raise NotImplementedError
+
+    def _close(self) -> None:
+        raise NotImplementedError
 
     def _receive(self) -> None:
         raise NotImplementedError
@@ -119,10 +154,12 @@ class _HostReceiver:
         try:
             session, seq, count = sbe_packet_header(data, peer)
         except (ValueError, struct.error):
-            stats.malformed_packets += 1
+            with stats.lock:
+                stats.malformed_packets += 1
             return
-        self._accounting.observe_packet(session, seq, count, recv_ns)
+        # Publish accounting and ring admission together, taking the ring lock once.
         with stats.lock:
+            self._accounting.observe_packet_locked(session, seq, count, recv_ns)
             if len(self._ring) < self._ring_size:
                 self._ring.append((data, recv_ns, count, peer))
                 stats.ring_packets += 1
@@ -155,7 +192,7 @@ class UdpReceiver(_HostReceiver):
         self._address, self._recv_buf = (host, port), recv_buf
         self._sock: socket.socket | None = None
 
-    def start(self) -> None:
+    def _open(self) -> None:
         """Bind the socket (raises on a bind error) and start the drain thread, which
         inherits the caller's thread mask."""
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -167,14 +204,14 @@ class UdpReceiver(_HostReceiver):
                 pass  # capped by net.core.rmem_max; the default buffer still works
             sock.bind(self._address)
             sock.settimeout(_POLL_S)
+            self._sock = sock
+            self._start_thread()
         except BaseException:
             sock.close()
+            self._sock = None
             raise
-        self._sock = sock
-        self._start_thread()
 
-    def stop(self) -> None:
-        self._join()
+    def _close(self) -> None:
         if self._sock is not None:
             self._sock.close()
             self._sock = None
@@ -225,7 +262,7 @@ class DaqiriHostReceiver(_HostReceiver):
         self._daq = None
         self._port_id = -1
 
-    def start(self) -> None:
+    def _open(self) -> None:
         """Initialize DAQIRI and start the drain thread; a successful init is shut down again
         if a later step fails."""
         daq = require_daqiri(gpu=False)
@@ -255,8 +292,7 @@ class DaqiriHostReceiver(_HostReceiver):
                 daq.shutdown()
             raise
 
-    def stop(self) -> None:
-        self._join()
+    def _close(self) -> None:
         if self._daq is not None:
             self._daq.print_stats()
             self._daq.shutdown()

@@ -167,8 +167,9 @@ python3 -m holoscan_finance.tools.risk_bench \
 ```
 
 `gpu` runs inline on device bars. `gpu-host` and `cpu` use the worker functions with the
-new bars of each window. `compare` pairs the GPU processor with the spawned CPU
-cross-check. The benchmark covers a generation's first window, growth, rebuilds and
+new bars of each window. `compare` pairs the GPU processor with a CPU cross-check.
+Use [`--worker-mode`](FREE_THREADING.md) to choose a thread or process for background
+work. The benchmark covers a generation's first window, growth, rebuilds and
 one-, two- and three-bar slides, with an untimed warm-up cycle first. `--returns` builds
 bars from the synthetic tape, including its invalid marks and missing returns.
 

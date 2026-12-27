@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 
+from ..analytics.workers import WORKER_MODES
 from ..ingest.affinity import CpuSets, parse_cpu_list
 from ..settings import GPU_INGEST_MODES, INGEST_MODES, BarSettings, IngestDefaults
 from .runner import usage_error
@@ -29,6 +30,17 @@ def add_bar_flags(p: argparse.ArgumentParser) -> None:
     g.add_argument("--stale-seconds", type=int, default=d.stale_seconds)
     g.add_argument("--min-bars", type=int, default=d.min_bars)
     g.add_argument("--max-spread-bps", type=float, default=d.max_spread_bps)
+
+
+def add_worker_mode(group: argparse._ArgumentGroup) -> None:
+    group.add_argument(
+        "--worker-mode",
+        choices=WORKER_MODES,
+        default="auto",
+        help="auto uses threads for background risk and cross-checks without the GIL and "
+        "spawned processes with it. GPU front ends keep GPU risk inline in auto mode. "
+        "Only a forced process stages device bars through host memory.",
+    )
 
 
 def add_placement_flags(p: argparse.ArgumentParser) -> None:
@@ -142,6 +154,7 @@ def equity_analytics_parser() -> argparse.ArgumentParser:
 
     g = p.add_argument_group("analytics")
     g.add_argument("--analytics-backend", choices=("compare", "cpu", "gpu"), default="compare")
+    add_worker_mode(g)
     g.add_argument(
         "--interval",
         type=float,

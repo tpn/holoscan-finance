@@ -117,7 +117,8 @@ def compose(args: argparse.Namespace, ctx: EquityContext) -> tuple[hs.Graph, Lan
         RollingRiskOp,
         "risk",
         backend="cpu" if args.analytics_backend == "cpu" else "gpu",
-        executor="inline" if gpu_front_end else "process",  # host paths: off the decoder's GIL
+        executor="inline" if gpu_front_end and args.worker_mode == "auto" else "process",
+        worker_mode=args.worker_mode,
         bar_seconds=ctx.settings.bar_seconds,
         gpu_device=args.gpu_device,
         min_interval_us=round(args.interval * 1e6),
@@ -140,6 +141,7 @@ def compose(args: argparse.Namespace, ctx: EquityContext) -> tuple[hs.Graph, Lan
         crosscheck = g.op(
             RiskCrossCheckOp,
             "crosscheck",
+            worker_mode=args.worker_mode,
             bar_seconds=ctx.settings.bar_seconds,
             cpu_threads=args.cpu_threads,
             full_window_bars=ctx.settings.window_bars,

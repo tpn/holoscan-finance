@@ -42,13 +42,17 @@ class ReceiveAccounting:
 
     def observe_packet(self, session: tuple, seq: int, count: int, recv_ns: int) -> None:
         """Account one framed packet that arrived at ``recv_ns`` (wall clock)."""
+        with self.stats.lock:
+            self.observe_packet_locked(session, seq, count, recv_ns)
+
+    def observe_packet_locked(self, session: tuple, seq: int, count: int, recv_ns: int) -> None:
+        """The host receiver already holds stats.lock for ring admission."""
         st = self.stats
         self._sequence(session, seq, count)
         st.last_packet_wall_ns = recv_ns
         st.packets += 1
         st.received_messages += count
-        with st.lock:
-            st.add_bucket(recv_ns, count)
+        st.add_bucket(recv_ns, count)
 
     def observe_burst(self, header_t: np.ndarray, recv_ns: int) -> np.ndarray:
         """Account one burst from its receive header, ``HEADER_COLS x n`` (payload length,
@@ -56,35 +60,38 @@ class ReceiveAccounting:
         are UDP and passed the framing check, the candidates for decode."""
         length, sport, sip, status, count, seq = header_t
         st = self.stats
-        st.bursts += 1
         udp = length >= 0
-        st.non_udp_frames += int((~udp).sum())  # strip_udp_datagram -> None: never framed
-        st.malformed_packets += int((udp & (status == 1)).sum())
+        non_udp = int((~udp).sum())  # strip_udp_datagram -> None: never framed
+        malformed = int((udp & (status == 1)).sum())
         cand = np.flatnonzero(udp & (status != 1))
-        if not len(cand):
-            return cand
-        seq_c, cnt_c = seq[cand], count[cand]
-        sess = np.stack([sip[cand], sport[cand]], axis=1)
-        single = len(cand) == 1 or bool((sess == sess[0]).all())
-        contiguous = len(cand) == 1 or bool(np.array_equal(seq_c[1:], seq_c[:-1] + cnt_c[:-1]))
-        first = int(seq_c[0])
-        session0 = tuple(int(x) for x in sess[0])
-        expected = self._expected if session0 == self._session else None
-        if single and contiguous and (expected is None or first >= expected):
-            # The normal burst: one sender, no reordering inside, nothing older than expected.
-            self._session = session0
-            if expected is not None and first > expected:
-                st.dropped += first - expected
-                st.stall_event("gap", 0, messages=first - expected)
-            self._expected = int(seq_c[-1] + cnt_c[-1])
-        else:
-            for s, q, c in zip(map(tuple, sess.tolist()), seq_c.tolist(), cnt_c.tolist()):
-                self._sequence(s, q, c)
-        st.packets += len(cand)
-        msgs = int(cnt_c.sum())
-        st.received_messages += msgs
-        st.last_packet_wall_ns = recv_ns
+        if len(cand):  # keep NumPy work outside the ring lock
+            seq_c, cnt_c = seq[cand], count[cand]
+            sess = np.stack([sip[cand], sport[cand]], axis=1)
+            single = len(cand) == 1 or bool((sess == sess[0]).all())
+            contiguous = len(cand) == 1 or bool(np.array_equal(seq_c[1:], seq_c[:-1] + cnt_c[:-1]))
+            first = int(seq_c[0])
+            session0 = tuple(int(x) for x in sess[0])
+            msgs = int(cnt_c.sum())
         with st.lock:
+            st.bursts += 1
+            st.non_udp_frames += non_udp
+            st.malformed_packets += malformed
+            if not len(cand):
+                return cand
+            expected = self._expected if session0 == self._session else None
+            if single and contiguous and (expected is None or first >= expected):
+                # One sender, no reordering inside, nothing older than expected.
+                self._session = session0
+                if expected is not None and first > expected:
+                    st.dropped += first - expected
+                    st.stall_event("gap", 0, messages=first - expected)
+                self._expected = int(seq_c[-1] + cnt_c[-1])
+            else:
+                for s, q, c in zip(map(tuple, sess.tolist()), seq_c.tolist(), cnt_c.tolist()):
+                    self._sequence(s, q, c)
+            st.packets += len(cand)
+            st.received_messages += msgs
+            st.last_packet_wall_ns = recv_ns
             st.add_bucket(recv_ns, msgs)
         return cand
 

@@ -142,9 +142,10 @@ microstructure noise ([Aït-Sahalia and Yu](https://arxiv.org/abs/0906.1444)).
 The receiver, SBE decode and the quote bars run on one Holoscan lane (thread); the
 risk operator and its publisher run on a second, and in `compare` mode the CPU
 cross-check and its publisher on a third ([architecture](ARCHITECTURE.md)). On the host
-front ends (`udp`, `daqiri-host`) the GPU and CPU analytics each run in a spawned
-process; on the GPU front ends (`gpudirect`, `replay`) the GPU analytics
-(`RollingRiskOp`) run in-process on the device-resident window.
+front ends (`udp`, `daqiri-host`) the GPU and CPU analytics each use a background
+worker. By default the worker runs in a spawned process with the GIL on and a
+thread with the GIL off. GPU front ends (`gpudirect`, `replay`) run GPU analytics
+inline on device windows by default. See [worker modes](FREE_THREADING.md).
 
 The bars hand each new window to risk through a latest-only mailbox, so a slow analysis
 skips windows instead of delaying the bars. The risk operator checks for a new window
@@ -167,7 +168,7 @@ its kind, is one launch of a CUDA graph captured at allocation: the window's sha
 new bars' addresses travel in a small control block that the graph copies to the device
 first. If the capture fails (another thread synchronized the whole device meanwhile), the
 windows run the same work eagerly and the capture is retried 256 windows later.
-A spawned worker keeps the window it analyzed last, so risk sends it only the new bars
+A host-input worker keeps the window it analyzed last, so risk sends it only the new bars
 of a sliding window (the full window after a gap, a new generation or a new worker). A CPU
 worker tunes its BLAS thread count once per universe, before the first window: when the
 manifest announces it, or, in `replay` mode, where the universe is registered before the
@@ -178,8 +179,8 @@ matrix, does not depend on the returns), twice, and keeps the second pass's time
 process's first engine slides faster than every later one, the engine the worker keeps
 included, so a single pass understated the first candidate. It keeps the fewest threads
 within 10% of the fastest, since threads that win only by noise in an idle tuning stall
-once the pipeline's own threads compete for the cores. The tuned limit then stays in force,
-and no window waits for a tuning, so in `compare` mode no GPU result does either.
+once the pipeline's own threads compete for the cores. The limit stays in force in a
+spawned worker. A worker thread applies the limit only for the duration of each job.
 
 `market_data_bench --check` checks the bars inside the graph: the decoded stream feeds a
 GPU and a CPU `QuoteBarsOp`, every GPU window is compared with its CPU twin by

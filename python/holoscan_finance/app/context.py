@@ -32,7 +32,7 @@ from ..marketdata.framing import PcapFrames
 from ..ref import Knob
 from ..settings import BarSettings
 from ..telemetry.capture import CaptureTap, percentiles
-from ..telemetry.stalls import StallMonitor
+from ..telemetry.stalls import StallMonitor, runtime_info
 from ..telemetry.stats import BarsStats, IngestStats, RiskStats
 from .cli import bar_settings
 from .drained import DrainedCondition
@@ -203,7 +203,7 @@ class EquityContext:
             "stop_reason": self.stop_reason,
             "errors": report_diagnostics(session),
             "unmet_expectations": self.expectations(),
-            "config": dict(vars(self.args)),
+            "config": vars(self.args) | runtime_info(),
             "generation": self.directory.generation,
             "ingest": {
                 "front_end": ingest.front_end,
@@ -230,6 +230,8 @@ class EquityContext:
                 "lane_cpus": bars.lane_cpus,
             },
             "risk": {
+                "worker_mode": risk.worker_mode,
+                "crosscheck_worker_mode": risk.crosscheck_worker_mode,
                 "analyzed": risk.analyzed,
                 "windows_received": risk.windows_received,
                 "windows_superseded": risk.windows_superseded,

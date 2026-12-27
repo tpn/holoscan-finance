@@ -84,12 +84,13 @@ counters) and the dashboard's compact results. Four things made that true:
 - **Device-resident bars.** Closed bars stay on the GPU and the window is a tuple of CuPy
   vectors, which the analytics copy into their own window buffer one new bar at a time,
   instead of copying each bar to the host.
-- **In-process GPU analytics.** `RollingRiskOp` runs in the receiving process and accepts
+- **In-process GPU analytics.** By default `RollingRiskOp` runs in the receiving process and accepts
   the device window directly, computing eligibility (`var`) on the GPU too, with no
   allocation per window and one small device-to-host copy of the results. Its input
   keeps only the newest window (a `DROP_OLDEST`/1 edge into a one-window slot), so slow
-  analytics skip windows instead of stalling ingest. (In `compare` mode the CPU comparator
-  receives a host copy; that is validation, not the data path.)
+  analytics skip windows instead of stalling ingest. The CPU comparator in `compare`
+  mode receives a host copy. Explicit `--worker-mode process` also stages returns on
+  the host. A [worker thread](FREE_THREADING.md) can share the device vectors directly.
 
 Beyond the analytics kernels that every GPU analytics run uses, this mode adds **custom
 CUDA kernels** for gather, SBE decode and quote bars, compiled at startup with CuPy's

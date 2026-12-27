@@ -10,6 +10,7 @@ reset), and the host views ``counts`` and ``symbol_arrays``.
 
 from __future__ import annotations
 
+import threading
 from collections import deque
 
 import numpy as np
@@ -18,6 +19,12 @@ from .records import CONDITION, HALTED, QUOTE, TRADE
 
 
 class QuoteBars:
+    """One event-time shard. Observe ordered batches and read snapshots from any thread.
+
+    Methods synchronize at batch boundaries. Direct access to mutable working arrays
+    and counters is for the owning lane only.
+    """
+
     def __init__(
         self,
         symbols,
@@ -38,6 +45,7 @@ class QuoteBars:
             or not 2 <= min_bars <= window_seconds // bar_seconds
         ):
             raise ValueError("invalid bar, window, staleness or minimum-observation settings")
+        self._lock = threading.Lock()
         self.symbols = list(symbols)
         self.bar_ns = int(bar_seconds * 10**9)
         self.stale_ns = int(stale_seconds * 10**9)
@@ -65,6 +73,7 @@ class QuoteBars:
         marks = np.where(fresh, self.mid, np.nan)
         with np.errstate(invalid="ignore", divide="ignore"):
             returns = np.log(marks / self.previous)
+        returns.flags.writeable = False
         self.rows.append(returns)
         self.marks.append(marks.copy())
         self.times.append(self.boundary)
@@ -72,6 +81,10 @@ class QuoteBars:
         self.completed_bars += 1
 
     def observe(self, batch):
+        with self._lock:
+            self._observe(batch)
+
+    def _observe(self, batch):
         a = batch.events
         if not len(a):
             return
@@ -147,37 +160,39 @@ class QuoteBars:
         self.last_event_ns = int(a["timestamp_ns"][-1])
 
     def window(self):
-        if len(self.rows) < self.min_bars:
+        parts = self.window_parts()
+        if parts is None:
             return None
-        # The first bar has no previous midpoint: wait until enough post-start returns.
-        rows, times = np.asarray(self.rows), np.asarray(self.times, dtype=np.int64)
-        if times[0] == self.first_boundary:
-            rows, times = rows[1:], times[1:]
-        return (rows.copy(), times.copy()) if len(rows) >= self.min_bars else None
+        rows, times = parts
+        return np.stack(rows), times
 
     def window_parts(self) -> tuple[list[np.ndarray], np.ndarray] | None:
         """``window()`` without stacking: the per-bar return vectors, oldest first, which
         are never modified after their bar closes, and a host copy of the times."""
-        if len(self.rows) < self.min_bars:
-            return None
-        rows, times = list(self.rows), np.asarray(self.times, dtype=np.int64)
-        if times[0] == self.first_boundary:
-            rows, times = rows[1:], times[1:]
-        return (rows, times.copy()) if len(rows) >= self.min_bars else None
+        with self._lock:
+            if len(self.rows) < self.min_bars:
+                return None
+            rows, times = list(self.rows), np.asarray(self.times, dtype=np.int64)
+            if times[0] == self.first_boundary:
+                rows, times = rows[1:], times[1:]
+            return (rows, times) if len(rows) >= self.min_bars else None
 
     def reset_marks(self) -> None:
         """Unknown missing updates (sequence gap): require refreshed marks and a new return
         endpoint."""
-        self.mid[:] = np.nan
-        self.previous[:] = np.nan
+        with self._lock:
+            self.mid[:] = np.nan
+            self.previous[:] = np.nan
 
     def counts(self) -> np.ndarray:
         """``uint64[5]``: events, quotes, trades, invalid_quotes, late_events."""
-        return np.array(
-            [self.events, self.quotes, self.trades, self.invalid_quotes, self.late_events],
-            dtype=np.uint64,
-        )
+        with self._lock:
+            return np.array(
+                [self.events, self.quotes, self.trades, self.invalid_quotes, self.late_events],
+                dtype=np.uint64,
+            )
 
     def symbol_arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Copies of (mid, trade, volume, quote_time)."""
-        return self.mid.copy(), self.trade.copy(), self.volume.copy(), self.quote_time.copy()
+        with self._lock:
+            return self.mid.copy(), self.trade.copy(), self.volume.copy(), self.quote_time.copy()

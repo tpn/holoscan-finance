@@ -213,7 +213,9 @@ def test_drain_error_fails_the_run_with_its_message(nic):
             assert wait(lambda: stats.error is not None)
             result = running.finish(check=False)
     assert not result.ok
-    assert "GPU SBE RX failed: gather_frame launch failed" in result.describe_failure()
+    assert "GPU SBE RX failed: gather_frame launch failed" in " ".join(
+        result.describe_failure().split()
+    )
 
 
 @pytest.mark.parametrize(
@@ -251,7 +253,7 @@ def test_start_failures_undo_daqiri_init(nic, monkeypatch, fault, message, shutd
         monkeypatch.setattr(gpu_sbe_source, "thread_mask", unrestorable)
     with OperatorTestHarness(GpuSbeSourceOp, params={"warmup": False}) as h:
         result = h.run(TestRunOptions(timeout_ms=10_000), check=False)
-    assert not result.ok and message in result.describe_failure()
+    assert not result.ok and message in " ".join(result.describe_failure().split())
     assert fake.shutdowns == shutdowns
     assert len(FakeNativeDrain.instances) == (1 if fault == "mask" else 0)
 

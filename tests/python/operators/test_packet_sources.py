@@ -230,7 +230,8 @@ def test_daqiri_failures_fail_the_run_with_their_message(monkeypatch, fault, mes
     monkeypatch.setitem(sys.modules, "daqiri", fake)
     with OperatorTestHarness(DaqiriPacketSourceOp, params={}) as h:
         result = h.run(TestRunOptions(timeout_ms=10_000), check=False)
-    assert not result.ok and message in result.describe_failure()
+    # SDK diagnostics can wrap the error at a different column for each traceback.
+    assert not result.ok and message in " ".join(result.describe_failure().split())
     if fault == "read":
         assert len(fake.freed) == 1  # the burst went back although the read failed
     assert fake.shutdowns == (0 if fault == "bindings" else 1)

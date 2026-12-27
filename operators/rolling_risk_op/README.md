@@ -45,7 +45,8 @@ poll period.
 | Param | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `backend` | str | `"gpu"` | `gpu` or `cpu` |
-| `executor` | str | `"inline"` | `inline` (in the lane) or `process` (one spawned worker; the host front ends use it to keep BLAS and CUDA off the decoder's GIL). `cpu`+`inline` is for tests: SciPy holds the GIL |
+| `executor` | str | `"inline"` | `inline` runs in the lane. The existing `process` setting requests a background worker of type `worker_mode`. |
+| `worker_mode` | str | `"auto"` | `thread` runs in the same process, `process` spawns a child. `auto` uses a thread when the GIL is disabled and a process otherwise. Ignored for inline execution. |
 | `bar_seconds` | int | `5` | annualizes volatility (252 days of 6.5 hours) |
 | `gpu_device` | int | `0` | CUDA device |
 | `min_interval_us` | int | `50000` | at most one analysis per interval (`--interval 0.05`) |
@@ -55,7 +56,7 @@ poll period.
 | `gate` | `Ref` | `Ref()` | `Ref(CrossCheckGate)`; while a claim is open no window is analyzed |
 | `cpu_threads` | int | `0` | process + cpu: BLAS threads; `0` tunes over {1, 2, 4, 8, all} once per universe (the fewest within 10% of the fastest steady one-bar slide, timed in a second pass) |
 | `full_window_bars` | int | `60` | the bars' full window, `window_seconds // bar_seconds` (set it to that: the engine's workspaces hold it, so growth windows never reallocate; a longer window grows them while data flows); process + cpu: the window the worker's BLAS tuning times |
-| `worker_cpus` | list | `[]` | CPUs of the spawned worker (`pin_worker`); `[]` inherits |
+| `worker_cpus` | list | `[]` | CPUs of the background worker. `[]` inherits. |
 | `directory` | `Ref` | `Ref()` | `Ref(Knob[FeedDirectory])`; process + cpu: the worker tunes its BLAS threads for each new universe as its manifest arrives, before the first window (in `start()` for a universe registered before the graph runs, as `replay` does); empty: at the universe's first window |
 | `deadline_us` | int | `0` | `>0`: count poll ticks that started this late (`late_activations`): almost always the ticks right after an analysis that overran the period, not late windows |
 | `stats` | `Ref` | `Ref()` | `Ref(RiskStats)`; private if empty |
@@ -80,7 +81,7 @@ poll period.
   makes identical choices and times the same work.
 - Outputs go through hold-and-retry: on `BackpressuredError` the update is retried at the
   next poll, before any new analysis.
-- Process executor: the worker is spawned and pinged in `start()`; a worker exception sets
+- The background worker starts and answers a ping in `start()`. A worker exception sets
   `RiskStats.error` (`"Analytics failed: ..."`) and stops further analyses, and releases the
   gate if that window was validated (no comparison will come for it).
   `host_variance` needs the inline executor: the workers rank by their own variance. The

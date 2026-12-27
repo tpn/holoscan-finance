@@ -8,8 +8,8 @@ Ports: ``window`` (in, ``BarWindow``) -> ``risk`` (out, ``RiskUpdate``) and, onl
 ``lossless(8)``, same lane; ``validate`` -> ``RiskCrossCheckOp`` ``lossless(2)``. Lane: the
 entry of ``analytics``. It polls every ``poll_period_us`` (250 µs) and keeps the newest
 window in a slot, analyzing it as soon as ``min_interval_us`` has passed: run-on-arrival
-timing at a bounded rate. ``executor="process"`` runs the analysis in
-a spawned worker (host front ends: off the decoder's GIL). Processor:
+timing at a bounded rate. ``executor="process"`` runs the analysis in a
+background worker selected by ``worker_mode``. Processor:
 ``analytics.rolling.RollingRisk``.
 """
 
@@ -18,6 +18,7 @@ from __future__ import annotations
 import holoscan as hs
 
 from ..analytics.rolling import RollingRisk
+from ..analytics.workers import WORKER_MODES
 from ..ingest.affinity import normalize_cpu_list
 from ..ref import Ref
 from ..telemetry.stats import RiskStats
@@ -35,8 +36,9 @@ class RollingRiskOp(hs.Operator):
     executor = hs.Param(
         "inline",
         allowed=["inline", "process"],
-        description="process: one spawned worker; cpu+inline is for tests (SciPy holds the GIL)",
+        description="inline runs in the lane, process uses one background worker",
     )
+    worker_mode = hs.Param("auto", allowed=list(WORKER_MODES), description="background worker type")
     bar_seconds = hs.Param(5, range=(1, 3600), description="annualizes the volatility")
     gpu_device = hs.Param(0, range=(0, 63))
     min_interval_us = hs.Param(
@@ -57,7 +59,7 @@ class RollingRiskOp(hs.Operator):
         description="the bars' full window (window_seconds // bar_seconds): engine capacity,"
         " and the window the CPU worker's BLAS tuning times",
     )
-    worker_cpus = hs.Param([], description="pin_worker set of the process executor; [] inherits")
+    worker_cpus = hs.Param([], description="CPU set of the worker, [] inherits")
     directory = hs.Param(
         Ref(),
         description="Ref(Knob[FeedDirectory]); process + cpu: tune the worker for each new"
@@ -104,6 +106,7 @@ class RollingRiskOp(hs.Operator):
         self._risk = RollingRisk(
             backend=self.backend,
             executor=self.executor,
+            worker_mode=self.worker_mode,
             bar_seconds=self.bar_seconds,
             gpu_device=self.gpu_device,
             min_interval_ns=self.min_interval_us * 1000,

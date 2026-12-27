@@ -56,8 +56,13 @@ def drain(xc: CpuCrossCheck, count: int, timeout_s: float = 60.0) -> list:
 
 
 @pytest.fixture
-def xc():
-    checker = CpuCrossCheck(cpu_threads=1, full_window_bars=12, stats=RiskStats())
+def xc(request):
+    checker = CpuCrossCheck(
+        worker_mode=getattr(request, "param", "auto"),
+        cpu_threads=1,
+        full_window_bars=12,
+        stats=RiskStats(),
+    )
     checker.start()
     yield checker
     checker.stop()
@@ -97,10 +102,13 @@ def test_a_worker_exception_becomes_an_error_comparison(xc):
     assert ok.update is good and ok.agreement  # the worker survives a failed job
 
 
+@pytest.mark.parametrize("xc", ["process"], indirect=True)
 def test_a_worker_that_died_while_idle_becomes_an_error_comparison(xc):
     """The next submit raises BrokenProcessPool; it must not escape ``poll`` (and fail the
     run): the update is published as an error comparison, which releases the gate."""
-    os.kill(xc._pool.submit(ping).result(timeout=60), signal.SIGKILL)
+    pid = xc._pool.submit(ping).result(timeout=60)
+    assert pid != os.getpid()
+    os.kill(pid, signal.SIGKILL)
     time.sleep(0.5)  # the pool's manager thread marks it broken
     (update,) = validated((12, 1))
     xc.submit(update)
@@ -127,6 +135,19 @@ def _sent_rows(xc: CpuCrossCheck) -> list[int]:
 
     xc._pool.submit = recording
     return sent
+
+
+@pytest.mark.parametrize("xc", ["thread"], indirect=True)
+def test_thread_cache_does_not_retain_full_snapshots_for_partial_slides(xc):
+    first, second = validated((12, 1), (13, 1))
+    for update in (first, second):
+        update.rows_host.flags.writeable = False
+        xc.submit(update)
+    assert all(c.agreement for c in drain(xc, 2))
+    assert xc.stats.crosscheck_worker_mode == "thread"
+    rows = xc._pool.submit(lambda: workers._state.windows["cpu"][2]).result(timeout=10)
+    assert np.shares_memory(rows[0], first.rows_host)
+    assert not np.shares_memory(rows[-1], second.rows_host)
 
 
 def test_a_sliding_window_travels_as_its_new_bars(xc):

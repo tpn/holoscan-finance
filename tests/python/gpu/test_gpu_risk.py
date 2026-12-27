@@ -48,18 +48,26 @@ def _device_windows(rows: np.ndarray) -> list[BarWindow]:
 
 
 @pytest.mark.parametrize("validate", [True, False])
-def test_rolling_risk_on_device_windows_matches_the_engine(validate):
+@pytest.mark.parametrize("mode", ["auto", "thread"])
+def test_rolling_risk_on_device_windows_matches_the_engine(validate, mode):
     rng = np.random.default_rng(3)
     rows = rng.normal(0, 0.001, (61, 40))
     rows[5:9, 2] = np.nan
     rows[:, 7] = 0
     gate = CrossCheckGate()
-    risk = RollingRisk(backend="gpu", min_interval_ns=0, cross_check=validate, gate=gate)
+    risk = RollingRisk(
+        backend="gpu", worker_mode=mode, min_interval_ns=0, cross_check=validate, gate=gate
+    )
     risk.start()
     engine = CovarianceEngine("gpu")
     for w in _device_windows(rows):
+        cp.cuda.get_current_stream().synchronize()
         risk.offer(w)
         update = risk.poll()
+        if mode == "thread":
+            assert update is None
+            risk._future.result(timeout=60)
+            update = risk.poll()
         gate.release()  # stands in for the published comparison
         host = rows[w.times[0] : w.times[-1] + 1]
         observed = np.var(host, axis=0, ddof=1) if validate else None

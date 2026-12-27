@@ -12,17 +12,18 @@ import pytest
 from library.test_workers import check_new_bars_only_match_full_windows
 
 from holoscan_finance.analytics.agreement import agreement
-from holoscan_finance.analytics.workers import cpu_window, gpu_window, start_worker_pool
+from holoscan_finance.analytics.workers import RiskWorker, cpu_window, gpu_window, start_worker_pool
 
 pytestmark = pytest.mark.gpu
 pytest.importorskip("scipy")
 pytest.importorskip("threadpoolctl")
 
 
-def test_persistent_workers_match_after_roll_and_seek():
+@pytest.mark.parametrize("mode", ["process", "thread"])
+def test_persistent_workers_match_after_roll_and_seek(mode):
     rows = np.random.default_rng(42).normal(0, 0.001, (30, 12))
     rows[2:4, 3] = np.nan
-    with start_worker_pool() as cpu, start_worker_pool() as gpu:
+    with RiskWorker(worker_mode=mode) as cpu, RiskWorker(worker_mode=mode, gpu_device=0) as gpu:
         for generation, end, method in (
             (1, 10, "rebuild"),
             (1, 13, "incremental"),

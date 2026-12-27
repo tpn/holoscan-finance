@@ -241,7 +241,8 @@ class DeviceReplayDrain:
         self._lags: deque[int] = deque(maxlen=self._LAG_WINDOW)
         self._lag_count = 0
         self._lag_cache = (-1, 0.0, 0.0, 0.0)
-        # Written by the drain thread only (GIL-atomic reads).
+        # The drain writes scalar samples. Peak and gap counters also reset from
+        # the dashboard thread, so their updates share the ring condition.
         self._running = self._eof = False
         self._error = ""
         self._bursts = self._packets = self._peak = self._host_ns = self._last_rx_ns = 0
@@ -285,27 +286,32 @@ class DeviceReplayDrain:
                 self._cond.notify_all()
 
     def reset_peak(self) -> None:
-        self._peak = self._gap_max_ns = 0
-        self._gaps = [0] * len(_GAP_MS)
+        with self._cond:
+            self._peak = self._gap_max_ns = self._gap_at_ns = 0
+            self._gaps = [0] * len(_GAP_MS)
 
     def stats(self) -> dict:
         with self._cond:
             fill = self._written - self._released
+            peak, gap, at = self._peak, self._gap_max_ns, self._gap_at_ns
+            gaps = tuple(self._gaps)
             count, cached = self._lag_count, self._lag_cache
             lags = None if cached[0] == count else np.array(self._lags, np.float64)
         if lags is not None:  # only when bursts were added: stats() runs every 100 ms
             p50, p99 = np.percentile(lags, (50, 99)) / 1e6 if len(lags) else (0.0, 0.0)
             cached = (count, float(p50), float(p99), float(lags.max()) / 1e6 if len(lags) else 0.0)
-            self._lag_cache = cached
+            with self._cond:
+                if count > self._lag_cache[0]:
+                    self._lag_cache = cached
         return {
             "running": self._running,
             "bursts": self._bursts,
             "packets": self._packets,
-            "ring_peak": self._peak,
+            "ring_peak": peak,
             "fill": fill,
-            "poll_gap_max_ms": self._gap_max_ns / 1e6,
-            "poll_gap_at": self._gap_at_ns,
-            **{f"poll_gaps_{ms}ms": n for ms, n in zip(_GAP_MS, self._gaps)},
+            "poll_gap_max_ms": gap / 1e6,
+            "poll_gap_at": at,
+            **{f"poll_gaps_{ms}ms": n for ms, n in zip(_GAP_MS, gaps)},
             "ring_wait_ms": self._ring_wait_ns / 1e6,
             "ring_waits": self._ring_waits,
             "last_rx_ns": self._last_rx_ns,
@@ -329,13 +335,16 @@ class DeviceReplayDrain:
     # ---- the thread ----------------------------------------------------------------------
     def _thread_cpu_s(self) -> float:
         """CPU time of hf-replay: the evidence that a full ring costs the thread nothing."""
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            try:
-                return time.clock_gettime(time.pthread_getcpuclockid(thread.ident))
-            except OSError:  # it exited in between
-                pass
-        return self._cpu_s
+        # A pthread id can be invalid as soon as its thread exits. Keep the drain
+        # inside _run until the query has finished.
+        with self._cond:
+            thread = self._thread
+            if self._running and thread is not None and thread.is_alive():
+                try:
+                    return time.clock_gettime(time.pthread_getcpuclockid(thread.ident))
+                except OSError:
+                    pass
+            return self._cpu_s
 
     def _run(self) -> None:
         try:
@@ -344,8 +353,9 @@ class DeviceReplayDrain:
             logger.exception("replay drain failed")
             self._error = str(exc) or type(exc).__name__
         finally:
-            self._cpu_s = time.thread_time()
-            self._running = False
+            with self._cond:
+                self._cpu_s = time.thread_time()
+                self._running = False
 
     def _loop(self) -> None:
         import cupy as cp
@@ -397,11 +407,12 @@ class DeviceReplayDrain:
         return min(self._frames.n, ((t - t0 + 1) * self._pps + 999_999_999) // 1_000_000_000)
 
     def _poll_gap(self, now: int, gap: int) -> None:
-        if gap > self._gap_max_ns:
-            self._gap_max_ns, self._gap_at_ns = gap, now
-        for i, ms in enumerate(_GAP_MS):
-            if gap > ms * 1_000_000:
-                self._gaps[i] += 1
+        with self._cond:
+            if gap > self._gap_max_ns:
+                self._gap_max_ns, self._gap_at_ns = gap, now
+            for i, ms in enumerate(_GAP_MS):
+                if gap > ms * 1_000_000:
+                    self._gaps[i] += 1
 
     def _gather_burst(self, stream: Any, f: int, end: int, t_burst: int, deadline: int) -> bool:
         """Gather frames ``[f, end)`` into the ring and publish the record; False if stopped."""
@@ -441,10 +452,9 @@ class DeviceReplayDrain:
         with self._cond:
             self._records.append(record)
             self._written = pos + n
-            fill = self._written - self._released
+            self._peak = max(self._peak, self._written - self._released)
             self._lags.append(t_frames - deadline)
             self._lag_count += 1
-        self._peak = max(self._peak, fill)
         self._bursts += 1
         self._packets += n
         self._sent += n

@@ -87,6 +87,7 @@ class Drain {
   ~Drain() { stop(); }
 
   void start() {
+    std::lock_guard<std::mutex> lock(lifecycle_mu_);
     if (thread_.joinable()) throw std::runtime_error("drain already started");
     stop_.store(false);
     running_.store(true);
@@ -95,15 +96,18 @@ class Drain {
   }
 
   void stop() {
+    // Drop the mutex before reattaching this Python thread.
+    py::gil_scoped_release release;
+    std::lock_guard<std::mutex> lock(lifecycle_mu_);
     stop_.store(true);
-    if (thread_.joinable()) {
-      py::gil_scoped_release release;
-      thread_.join();
-    }
+    if (thread_.joinable()) thread_.join();
   }
 
   // All records published since the last call: int64 (k, kFields).
   py::array_t<int64_t> take() {
+    // Single-consumer protocol. Never block a Python caller behind NumPy allocation.
+    std::unique_lock<std::mutex> lock(take_mu_, std::try_to_lock);
+    if (!lock) throw std::runtime_error("concurrent drain take");
     const int64_t head = rec_head_.load(std::memory_order_acquire);
     const int64_t tail = rec_tail_.load(std::memory_order_relaxed);
     const int64_t k = head - tail;
@@ -120,7 +124,9 @@ class Drain {
   // Python has finished with every slot before ring position ``end``.
   void release(int64_t end) {
     int64_t cur = tail_.load(std::memory_order_relaxed);
-    if (end > cur) tail_.store(end, std::memory_order_release);
+    while (end > cur && !tail_.compare_exchange_weak(cur, end, std::memory_order_release,
+                                                    std::memory_order_relaxed)) {
+    }
   }
 
   void reset_peak() {
@@ -147,8 +153,12 @@ class Drain {
     d["ring_waits"] = ring_waits_.load();
     d["last_rx_ns"] = last_rx_ns_.load();
     d["host_ns"] = host_ns_.load();
-    std::lock_guard<std::mutex> lock(error_mu_);
-    d["error"] = error_;
+    std::string error;
+    {
+      std::lock_guard<std::mutex> lock(error_mu_);
+      error = error_;
+    }
+    d["error"] = error;
     return d;
   }
 
@@ -322,6 +332,7 @@ class Drain {
   const bool spin_;  // poll without sleeping (pinned only)
   std::atomic<int> cpu_now_{-1};
 
+  std::mutex lifecycle_mu_, take_mu_;
   std::thread thread_;
   std::atomic<bool> stop_{false}, running_{false};
   int64_t head_ = 0;  // next free ring position (drain thread only)
@@ -337,7 +348,14 @@ class Drain {
 
 }  // namespace
 
+#if defined(Py_GIL_DISABLED)
+#if PYBIND11_VERSION_HEX < 0x020D0000
+#error "Free-threaded builds require pybind11 >= 2.13 with mod_gil_not_used"
+#endif
+PYBIND11_MODULE(_daqiri_drain, m, py::mod_gil_not_used()) {
+#else
 PYBIND11_MODULE(_daqiri_drain, m) {
+#endif
   py::module_::import("daqiri");  // DAQIRI must be initialized by its own module
   py::class_<Drain>(m, "Drain")
       .def(py::init<int, int, uintptr_t, int, uintptr_t, uintptr_t, uintptr_t, int64_t, int,

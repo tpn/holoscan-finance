@@ -8,7 +8,7 @@ A one-window slot keeps only the newest window, and ``poll`` analyzes it at most
 up on arrival, within the operator's poll period, where a 50 ms clock added 28 ms at p50.
 Inline it keeps one engine, fed the window's parts (only the new bars are copied in),
 and resets it on a new generation; with ``executor="process"`` it runs
-``gpu_window``/``cpu_window`` in one spawned worker, off the decoder's GIL. The worker
+``gpu_window``/``cpu_window`` in one background worker (thread or process). The worker
 keeps the window it analyzed last, so a window that slides from it travels as its new
 bars only (the full window after a gap, a new generation or a lost worker state), and
 results come back as arrays. A CPU worker is tuned for a universe when its manifest
@@ -19,9 +19,10 @@ the inline GPU path.
 
 from __future__ import annotations
 
+import threading
 import time
 from collections.abc import Callable, Sequence
-from concurrent.futures import BrokenExecutor, Future, ProcessPoolExecutor
+from concurrent.futures import BrokenExecutor, Future
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -41,6 +42,10 @@ EXECUTORS = ("inline", "process")
 class RollingRisk:
     """The newest window, at most every ``min_interval_ns``, one validated window in flight.
 
+    With no options the inline path is preserved. Explicit ``worker_mode`` selects a
+    background worker. ``executor="process"`` is the legacy background execution switch,
+    with ``worker_mode="auto"`` choosing by runtime. ``executor="inline"`` always stays inline.
+
     With ``cross_check`` each analysis first claims ``gate`` (``try_claim``); a claimed
     window is ``validated`` and carries a host copy of its rows for the CPU comparison, and
     while a claim is open no window is analyzed (``ResultsStore`` releases it after
@@ -54,7 +59,7 @@ class RollingRisk:
         self,
         *,
         backend: str = "gpu",
-        executor: str = "inline",
+        executor: str | None = None,
         bar_seconds: int = 5,
         gpu_device: int = 0,
         min_interval_ns: int = 50_000_000,
@@ -64,9 +69,12 @@ class RollingRisk:
         cpu_threads: int = 0,
         full_window_bars: int = 60,
         worker_cpus: Sequence[int] = (),
+        worker_mode: workers.WorkerMode = "auto",
         stats: RiskStats | None = None,
         clock: Callable[[], int] = time.monotonic_ns,
     ) -> None:
+        if executor is None:
+            executor = "inline" if worker_mode == "auto" else "process"
         if backend not in BACKENDS or executor not in EXECUTORS:
             raise ValueError(f"backend must be one of {BACKENDS}, executor one of {EXECUTORS}")
         if cross_check and gate is None:
@@ -74,6 +82,9 @@ class RollingRisk:
         if host_variance and executor == "process":
             raise ValueError("host_variance needs the inline executor (workers rank on their own)")
         self.backend, self.executor = backend, executor
+        self._lock = threading.Lock()
+        workers.resolve_worker_mode(worker_mode)  # validate now, select at worker startup
+        self.worker_mode = worker_mode
         self.stats = stats if stats is not None else RiskStats()
         self._bar_seconds, self._gpu_device = bar_seconds, gpu_device
         self._min_interval_ns, self._clock = min_interval_ns, clock
@@ -84,7 +95,7 @@ class RollingRisk:
         self._last_start: int | None = None
         self._engine: CovarianceEngine | None = None
         self._generation: int | None = None
-        self._pool: ProcessPoolExecutor | None = None
+        self._pool: workers.RiskWorker | None = None
         self._future: Future | None = None
         self._job: tuple[BarWindow, bool, int, np.ndarray | None] | None = None
         self._sent: tuple[int, np.ndarray] | None = None  # the worker's window: generation, times
@@ -94,58 +105,77 @@ class RollingRisk:
         self._failed = False
 
     def start(self) -> None:
-        """Pre-spawn the worker (process), or activate the device on this thread and load the
-        risk kernels (inline GPU)."""
-        if self.executor == "process":
-            gpu_device = self._gpu_device if self.backend == "gpu" else None
-            self._pool = workers.start_worker_pool(self._worker_cpus, gpu_device=gpu_device)
-        elif self.backend == "gpu":
-            import cupy as cp
+        """Start the background worker or load the inline engine's dependencies."""
+        with self._lock:
+            if self.executor == "process":
+                if self._pool is not None:
+                    return
+                gpu_device = self._gpu_device if self.backend == "gpu" else None
+                self._pool = workers.RiskWorker(
+                    self._worker_cpus, gpu_device=gpu_device, worker_mode=self.worker_mode
+                )
+                self.stats.worker_mode = self._pool.mode
+                return
+            self.stats.worker_mode = "inline"
+            if self.backend == "gpu":
+                import cupy as cp
 
-            from ..marketdata.warmup import warm_risk_kernels
+                from ..marketdata.warmup import warm_risk_kernels
 
-            cp.cuda.Device(self._gpu_device).use()
-            # The first query reads ~100 driver attributes under the GIL: never per window.
-            gpu_name(cp, self._gpu_device)
-            warm_risk_kernels(self._gpu_device)
+                cp.cuda.Device(self._gpu_device).use()
+                # The first query reads ~100 driver attributes under the GIL: never per window.
+                gpu_name(cp, self._gpu_device)
+                warm_risk_kernels(self._gpu_device)
+            else:
+                # A cold SciPy import can span several arrivals on the latest-only edge.
+                import scipy.linalg.blas  # noqa: F401
 
     def stop(self) -> None:
-        if self._pool is not None:
-            self._pool.shutdown(wait=True, cancel_futures=True)
-            self._pool = None
-        self._future = self._job = self._engine = self._sent = None
-        self._tuning.reset()
-        self.stats.busy = False
+        with self._lock:
+            if self._pool is not None:
+                self._pool.shutdown(wait=True, cancel_futures=True)
+                self._pool = None
+            if self._job is not None and self._job[1]:
+                self._gate.release()
+            self._future = self._job = self._engine = self._sent = None
+            self._slot = self._last_start = self._generation = None
+            self._failed = False
+            self._tuning.reset()
+            self.stats.busy = False
 
     @property
     def tuning_pending(self) -> bool:
         """A ``prepare`` tuning has not been collected by ``poll`` yet."""
-        return self._tuning.pending
+        with self._lock:
+            return self._tuning.pending
 
     def prepare(self, width: int, *, wait: bool = False) -> None:
         """A CPU worker (``executor="process"``): tune it for a universe of ``width``
         instruments before its first window (``tune_cpu``), once per width, when it is idle
         (call it again until then); ``wait``: return once the tuning is done. Otherwise a
         no-op."""
-        if self.backend == "cpu" and self._pool is not None and self._future is None:
-            self._tuning.submit(self._pool, width)
-            if wait:
-                self._tuning.wait()
+        with self._lock:
+            if self.backend == "cpu" and self._pool is not None and self._future is None:
+                self._tuning.submit(self._pool, width)
+                if wait:
+                    self._tuning.wait()
 
     def offer(self, window: BarWindow) -> None:
         """Make ``window`` the next one to analyze; a waiting older window is superseded."""
-        self.stats.windows_received += 1
-        if self._slot is not None:
-            self.stats.windows_superseded += 1
-        self._slot = window
+        with self._lock:
+            self.stats.windows_received += 1
+            if self._slot is not None:
+                self.stats.windows_superseded += 1
+            self._slot = window
 
     def poll(self) -> RiskUpdate | None:
-        """A finished analysis, or None. Inline, the analysis runs in this call; the process
+        """A finished analysis, or None. Inline, the analysis runs in this call; the background
         executor collects a finished future and submits the next window in the same call."""
-        if self.executor == "process":
-            return self._poll_process()
-        job = self._take()
-        return None if job is None else self._analyze(*job)
+        with self._lock:
+            if self.executor == "process":
+                return self._poll_worker()
+            job = self._take()
+            return None if job is None else self._analyze(*job)
 
     def _take(self) -> tuple[BarWindow, bool, int] | None:
         """``(window, validated, started)`` once the interval has passed and the gate is free."""
@@ -197,7 +227,7 @@ class RollingRisk:
             rows_host = _host(window.rows)
         return result, rows_host
 
-    def _poll_process(self) -> RiskUpdate | None:
+    def _poll_worker(self) -> RiskUpdate | None:
         if not self._tuning.collect():
             return None
         update = None
@@ -216,17 +246,22 @@ class RollingRisk:
     ) -> None:
         """Send the window's new bars (all of them unless it slides from the worker's last
         window), plus the host copy a validated window carries."""
-        times, generation = window.times, window.generation
+        times, generation = workers.snapshot(window.times), window.generation
         new = len(times)
         if not full and self._sent is not None and self._sent[0] == generation:
             step = slide(self._sent[1], times)
-            new = len(times) if step is None else step[1]
-        rows = _host_rows(window.parts[len(times) - new :])
+            # A repeated window has no new vectors to stack. Send it in full.
+            if step is not None and step[1]:
+                new = step[1]
+        on_device = window.device and self.backend == "gpu" and self._pool.mode == "thread"
+        # A synchronized device window can stay on the GPU. Its immutable tuple is
+        # shared by reference and the engine stages only new vectors on a slide.
+        rows = window.parts if on_device else _host_rows(window.parts[len(times) - new :])
         self._sent = (generation, times)
         try:
             if self.backend == "gpu":
                 future = self._pool.submit(
-                    workers.gpu_window,
+                    workers.gpu_parts if on_device else workers.gpu_window,
                     rows,
                     times,
                     generation,
@@ -250,8 +285,13 @@ class RollingRisk:
             # The worker died while idle: _collect records it as it records a failed job.
             future = Future()
             future.set_exception(exc)
-        # The cross-check's host copy is stacked while the worker computes.
-        rows_host = _host(window.rows) if validated else None
+        # A full rebuild can share its detached snapshot with the cross-check.
+        rows_host = None
+        if validated:
+            if on_device:
+                rows_host = _host(window.rows)
+            else:
+                rows_host = rows if new == len(times) else _host_rows(window.parts)
         self._future, self._job = future, (window, validated, started, rows_host)
         self.stats.busy = True
 
@@ -296,9 +336,14 @@ class RollingRisk:
 
 def _host(rows: object) -> np.ndarray:
     """Window rows on the host (a D2H copy of a device window)."""
-    return rows if isinstance(rows, np.ndarray) else rows.get()
+    if isinstance(rows, np.ndarray):
+        return rows
+    with rows.device:
+        return rows.get()
 
 
 def _host_rows(parts: tuple) -> np.ndarray:
     """``(len(parts), N)`` host rows of per-bar vectors (host, or device: one D2H each)."""
-    return np.stack([p if isinstance(p, np.ndarray) else p.get() for p in parts])
+    rows = np.stack([_host(p) for p in parts])
+    rows.flags.writeable = False
+    return rows

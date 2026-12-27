@@ -2,11 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Stats objects that operators write and the dashboard, reports and finite runs read.
 
-Each field has one writer thread: the source lane (and the drain thread, under ``lock``,
-for the ring and bucket fields), the bars lane, the risk lane. Readers rely on GIL-atomic
-int reads, on immutable snapshots (``BarCounters``, ``SymbolSnapshot``) and on copies taken
-under ``IngestStats.lock``, which covers O(1) updates only; so the HTTP thread never touches
-CUDA or waits behind data-plane work. Counter names: ``dropped`` = sequence gaps,
+Each lane owns its scalar counters. Individual reads are samples, and immutable
+``BarCounters`` and ``SymbolSnapshot`` publish related fields together. Receive accounting
+and the ring share ``IngestStats.lock``. The heartbeat and drain publish stall diagnostics
+under a separate lock so reading them never blocks the socket drain. Counter names:
+``dropped`` = sequence gaps,
 ``ring_dropped`` = messages.
 """
 
@@ -71,6 +71,7 @@ class IngestStats:
 
     def __init__(self) -> None:
         self.lock = threading.Lock()
+        self._stall_lock = threading.RLock()  # timed() may report an event
         self.reset(front_end="")
 
     def reset(self, *, front_end: str) -> None:
@@ -89,7 +90,6 @@ class IngestStats:
         self.replay = None
         self.lane_cpus = []
         self._probe: SourceProbe | None = None
-        self._prev_burst_ns: int | None = None
         with self.lock:
             self.ring_packets = self.ring_msgs = self.ring_peak_local = 0
             self.buckets = deque(maxlen=600)
@@ -108,6 +108,8 @@ class IngestStats:
         """The last ``last`` buckets as ``[epoch_ms, msgs]``."""
         with self.lock:
             out = list(self.buckets)[-last:]
+            if out:
+                out[-1] = out[-1].copy()  # the only bucket still being updated in place
         ms = self.BUCKET_NS // 1_000_000
         return [[b * ms, n] for b, n in out]
 
@@ -120,7 +122,11 @@ class IngestStats:
         """Most packets held since the last ``reset_stalls()`` (the native drain's own peak
         when it runs)."""
         probe = self._probe
-        return probe.ring_peak() if probe is not None else self.ring_peak_local
+        return probe.ring_peak() if probe is not None else self.local_peak()
+
+    def local_peak(self) -> int:
+        with self.lock:
+            return self.ring_peak_local
 
     def pending_packets(self) -> int:
         """Packets received but not yet decoded."""
@@ -164,7 +170,9 @@ class IngestStats:
 
         A drain stall longer than the NIC buffer pool (``num_bufs`` packets) overflows the
         receive queue; DAQIRI counts those packets as missed."""
-        self.stalls = dict(burst_gaps_ms=[], worst_burst=None, worst_compute=None, events=[])
+        with self._stall_lock:
+            self._prev_burst_ns: int | None = None
+            self.stalls = dict(burst_gaps_ms=[], worst_burst=None, worst_compute=None, events=[])
         with self.lock:
             self.ring_peak_local = 0
         probe = self._probe
@@ -172,34 +180,44 @@ class IngestStats:
             probe.reset_peak()
 
     def stall_event(self, kind: str, ms: float, **detail: object) -> None:
-        if (ms > 50 or kind == "gap") and len(self.stalls["events"]) < 64:
-            self.stalls["events"].append(
-                dict(kind=kind, ms=round(ms, 1), at=round(time.monotonic(), 3), **detail)
-            )
+        if ms > 50 or kind == "gap":
+            with self._stall_lock:
+                if len(self.stalls["events"]) < 64:
+                    self.stalls["events"].append(
+                        dict(kind=kind, ms=round(ms, 1), at=round(time.monotonic(), 3), **detail)
+                    )
+
+    def native_stalls(self, metrics: dict) -> None:
+        """Publish one complete set of native metrics from the drain."""
+        with self._stall_lock:
+            self.stalls["native"] = metrics
 
     def burst_gap(self, t0_ns: int) -> None:
         """Record the gap before a NIC burst that arrived at ``t0_ns`` if over 20 ms."""
-        if self._prev_burst_ns is not None and t0_ns - self._prev_burst_ns > 20_000_000:
-            gaps = self.stalls["burst_gaps_ms"]
-            gaps.append(round((t0_ns - self._prev_burst_ns) / 1e6, 1))
-            if len(gaps) > 8:
-                gaps.remove(min(gaps))
-        self._prev_burst_ns = t0_ns
+        with self._stall_lock:
+            if self._prev_burst_ns is not None and t0_ns - self._prev_burst_ns > 20_000_000:
+                gaps = self.stalls["burst_gaps_ms"]
+                gaps.append(round((t0_ns - self._prev_burst_ns) / 1e6, 1))
+                if len(gaps) > 8:
+                    gaps.remove(min(gaps))
+            self._prev_burst_ns = t0_ns
 
     def timed(self, kind: str, marks: list[int], steps: tuple, **detail: object) -> None:
         """Record one drain (``burst``) or decode (``compute``) pass from its step marks."""
         ms = (marks[-1] - marks[0]) / 1e6
-        worst = self.stalls["worst_" + kind]
-        if ms > 50 or worst is None or ms > worst["ms"]:
-            split = {k: round((b - a) / 1e6, 1) for k, a, b in zip(steps, marks, marks[1:])}
-            self.stall_event(kind, ms, **split, **detail)
-            if worst is None or ms > worst["ms"]:
-                self.stalls["worst_" + kind] = dict(ms=round(ms, 1), **split, **detail)
+        with self._stall_lock:
+            worst = self.stalls["worst_" + kind]
+            if ms > 50 or worst is None or ms > worst["ms"]:
+                split = {k: round((b - a) / 1e6, 1) for k, a, b in zip(steps, marks, marks[1:])}
+                self.stall_event(kind, ms, **split, **detail)
+                if worst is None or ms > worst["ms"]:
+                    self.stalls["worst_" + kind] = dict(ms=round(ms, 1), **split, **detail)
 
     def stalls_view(self) -> dict:
         """Copies: the drain thread keeps appending while the snapshot serializes."""
-        st = self.stalls
-        return dict(st, burst_gaps_ms=sorted(st["burst_gaps_ms"]), events=list(st["events"]))
+        with self._stall_lock:
+            st = self.stalls
+            return dict(st, burst_gaps_ms=sorted(st["burst_gaps_ms"]), events=list(st["events"]))
 
 
 @dataclass(eq=False)
@@ -264,6 +282,8 @@ class RiskStats:
     lane_cpus: list[int] = field(default_factory=list)
     summaries: int = 0
     summary_drops: int = 0
+    worker_mode: str | None = None
+    crosscheck_worker_mode: str | None = None
 
 
 __all__ = [

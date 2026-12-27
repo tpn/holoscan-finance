@@ -6,14 +6,24 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import sys
 import threading
 import time
+import weakref
+from concurrent.futures import ThreadPoolExecutor
 
+from holoscan_finance.telemetry import stalls
 from holoscan_finance.telemetry.stalls import StallMonitor
 from holoscan_finance.telemetry.stats import IngestStats
 
 
-def hold_gil(seconds: float) -> None:
+def delay_ticker(monitor, seconds: float) -> None:
+    if not getattr(sys, "_is_gil_enabled", lambda: True)():
+        # PyDLL cannot stall peer threads without the GIL. Delay the actual ticker
+        # wait instead so the same lateness thresholds and event logic are exercised.
+        wait = monitor._stop.wait
+        monitor._stop.wait = lambda timeout: wait(timeout + seconds)
+        return
     # As a Python thread blocked in the kernel does: ctypes.PyDLL keeps the GIL.
     ctypes.PyDLL(None).usleep(int(seconds * 1e6))
 
@@ -32,7 +42,7 @@ def test_heartbeat_records_a_gil_stall_as_an_ingest_stall_event():
     try:
         assert wait_for(lambda: any(t.name == "stall-heartbeat" for t in threading.enumerate()))
         time.sleep(0.02)
-        hold_gil(0.15)
+        delay_ticker(monitor, 0.15)
         assert wait_for(lambda: monitor.heartbeat["max_ms"] > 50)
     finally:
         monitor.stop()
@@ -48,11 +58,18 @@ def test_short_oversleeps_are_tracked_but_not_reported():
     monitor.start()
     try:
         time.sleep(0.02)
-        hold_gil(0.03)
+        delay_ticker(monitor, 0.03)
         assert wait_for(lambda: monitor.heartbeat["max_ms"] > 10)
     finally:
         monitor.stop()
     assert not ingest.stalls["events"]
+
+
+def timer_count(monitor):
+    if stalls._free_threaded:
+        assert gc.callbacks.count(stalls._dispatch) == 1
+        return stalls._timers.count(monitor._gc_timer)
+    return gc.callbacks.count(monitor._gc_timer)
 
 
 def test_gc_pauses_are_timed_until_stop():
@@ -63,7 +80,7 @@ def test_gc_pauses_are_timed_until_stop():
         assert monitor.gc_pause["max_ms"] > 0 and monitor.gc_pause["generation"] is not None
     finally:
         monitor.stop()
-    assert monitor._gc_timer not in gc.callbacks
+    assert timer_count(monitor) == 0
     monitor.reset()
     gc.collect()
     assert monitor.gc_pause["max_ms"] == 0.0 and monitor.gc_pause["generation"] is None
@@ -74,10 +91,38 @@ def test_start_and_stop_are_idempotent():
     monitor.stop()
     monitor.start()
     monitor.start()
-    assert gc.callbacks.count(monitor._gc_timer) == 1
+    assert timer_count(monitor) == 1
     monitor.stop()
     monitor.stop()
-    assert monitor._gc_timer not in gc.callbacks
+    assert timer_count(monitor) == 0
+
+
+def test_start_stop_during_concurrent_collection():
+    monitor = StallMonitor(IngestStats())
+    ready = threading.Barrier(3)
+
+    def restart(monitor):
+        ready.wait()
+        for _ in range(20):
+            monitor.start()
+            time.sleep(0)
+            monitor.stop()
+
+    def collect():
+        ready.wait()
+        for _ in range(20):
+            gc.collect(0)
+            time.sleep(0)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        jobs = [pool.submit(restart, monitor), pool.submit(restart, monitor), pool.submit(collect)]
+        for job in jobs:
+            job.result()
+    assert timer_count(monitor) == 0
+    ref = weakref.ref(monitor)
+    del monitor
+    gc.collect()
+    assert ref() is None
 
 
 def test_stalls_has_its_shape():

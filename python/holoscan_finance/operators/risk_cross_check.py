@@ -6,7 +6,7 @@ Ports: ``risk`` (in, validated ``RiskUpdate`` with ``rows_host``) -> ``compariso
 ``RiskComparison``). Edges: in, ``lossless(2)`` from ``RollingRiskOp.validate`` (another
 lane; the gate keeps one in flight); out, ``lossless(2)`` to the ``CallbackSinkOp`` that
 publishes comparisons and releases the gate, same lane. Lane: the entry of ``crosscheck``.
-It polls every ``poll_period_us`` (5 ms) for the spawned ``cpu_window`` worker, and with a
+It polls every ``poll_period_us`` (5 ms) for the ``cpu_window`` worker, and with a
 ``directory`` has the worker tune its BLAS threads for each new universe as its manifest
 arrives, or in ``start`` for a universe registered before the graph runs (replay, whose
 drain starts with its source), so no GPU result waits for the tuning. Processor:
@@ -18,6 +18,7 @@ from __future__ import annotations
 import holoscan as hs
 
 from ..analytics.crosscheck import CpuCrossCheck
+from ..analytics.workers import WORKER_MODES
 from ..ingest.affinity import normalize_cpu_list
 from ..ref import Ref
 from ..telemetry.stats import RiskStats
@@ -39,7 +40,8 @@ class RiskCrossCheckOp(hs.Operator):
         " and the window the BLAS tuning times",
     )
     poll_period_us = hs.Param(5000, range=(1000, 100_000))
-    worker_cpus = hs.Param([], description="pin_worker set of the worker; [] inherits")
+    worker_mode = hs.Param("auto", allowed=list(WORKER_MODES), description="CPU worker type")
+    worker_cpus = hs.Param([], description="CPU set of the worker, [] inherits")
     directory = hs.Param(
         Ref(),
         description="Ref(Knob[FeedDirectory]): tune the worker for each new universe when its"
@@ -65,6 +67,7 @@ class RiskCrossCheckOp(hs.Operator):
     def start(self) -> None:
         self._pending = PendingEmits()
         self._xc = CpuCrossCheck(
+            worker_mode=self.worker_mode,
             bar_seconds=self.bar_seconds,
             cpu_threads=self.cpu_threads,
             full_window_bars=self.full_window_bars,

@@ -23,7 +23,7 @@ flowchart TB
         decode -->|"events · lossless(16)"| bars
     end
     subgraph lane_analytics["lane analytics"]
-        risk["risk · RollingRiskOp<br/>gpu inline with GPU front ends, spawned process with host front ends"]
+        risk["risk · RollingRiskOp<br/>inline with GPU front ends, worker with host front ends by default"]
         publish["publish · CallbackSinkOp<br/>ResultsStore.on_risk"]
         risk -->|"risk · lossless(8)"| publish
     end
@@ -54,8 +54,11 @@ Only the front end changes between ingest modes; every operator after it is shar
 | `udp` | `UdpPacketSourceOp` (kernel socket) → `SbeDecodeOp` | `QuoteBarsOp(cpu)` | `RollingRiskOp(process)` |
 | `daqiri-host` | `DaqiriPacketSourceOp` (DAQIRI into pinned host memory) → `SbeDecodeOp` | `QuoteBarsOp(cpu)` | `RollingRiskOp(process)` |
 
-GPU front ends always run GPU analytics (`compare` or `gpu`), so market data never reaches
-the CPU.
+`--worker-mode auto` keeps GPU risk inline on GPU front ends. For host front ends and
+the CPU cross-check, it uses a thread when the GIL is disabled and a spawned process
+otherwise. Pass `--worker-mode thread` or `--worker-mode process` to force both workers.
+On GPU front ends a worker thread shares completed device bars. A spawned GPU worker
+stages bar returns through host memory. The risk calculation still runs on the GPU.
 
 ## Run
 

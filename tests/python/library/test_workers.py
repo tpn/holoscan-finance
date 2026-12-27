@@ -76,7 +76,7 @@ def check_new_bars_only_match_full_windows(window_fn, backend="cpu", **kwargs):
             reference = CovarianceEngine(backend)
         result = window_fn(rows[end - new : end], times, generation, 5, **kwargs)
         want = reference.update(rows[start:end], times)
-        np.testing.assert_array_equal(np.stack(workers._windows[backend][2]), rows[start:end])
+        np.testing.assert_array_equal(np.stack(workers._state.windows[backend][2]), rows[start:end])
         for key in ("method", "added_bars", "expired_bars", "eligible_indices", "heatmap_indices"):
             assert result[key] == want[key], (generation, start, end, key)
         np.testing.assert_allclose(result["annual_vol"], want["annual_vol"], rtol=1e-10)

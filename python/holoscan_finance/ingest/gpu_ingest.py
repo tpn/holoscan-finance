@@ -80,9 +80,10 @@ class GpuIngest:
 
     def end_input(self, error: str | None = None) -> None:
         """A pushing drain (``PythonGpuDrain``) stopped receiving, with ``error`` if it failed."""
-        if error:
-            self.stats.error = error
-        self._input_ended = True
+        with self.stats.lock:
+            if error:
+                self.stats.error = error
+            self._input_ended = True
 
     def account_burst(
         self,
@@ -134,9 +135,13 @@ class GpuIngest:
             self._checked_ns = now
             st = drain.stats()
             stats.drain_host_ns = st["host_ns"]
-            stats.stalls["native"] = {k: st[k] for k in _NATIVE_STALL_KEYS} | {
-                k: v for k, v in st.items() if k.startswith("poll_gaps_") or k in ("cpu", "spin")
-            }
+            stats.native_stalls(
+                {
+                    k: v
+                    for k, v in st.items()
+                    if k in _NATIVE_STALL_KEYS or k.startswith("poll_gaps_") or k in ("cpu", "spin")
+                }
+            )
             if "replay" in st:
                 stats.replay = st["replay"]
             if st["error"]:
@@ -145,7 +150,7 @@ class GpuIngest:
                 # The replay drain knows where its input ends; a NIC goes silent.
                 st["eof"] if "eof" in st else now - st["last_rx_ns"] > self._timeout_ns
             ):
-                self._input_ended = True
+                self.end_input()
         ring = self._ring
         for start, n, recv_ns, *marks, wait_ns in drain.take().tolist():
             stats.burst_gap(marks[0])
@@ -233,7 +238,8 @@ class GpuIngest:
     @property
     def eof(self) -> bool:
         """The drain's input ended (``keep_alive`` off) and every queued burst was decoded."""
-        return self._input_ended and not self._bursts
+        with self.stats.lock:
+            return self._input_ended and not self._bursts
 
     def probe(self) -> SourceProbe:
         """Liveness, pending packets and peak fill, from the records drain when there is one."""
@@ -247,7 +253,7 @@ class GpuIngest:
             return SourceProbe(
                 alive=lambda: not self._input_ended,
                 pending=queued,
-                ring_peak=lambda: stats.ring_peak_local,
+                ring_peak=stats.local_peak,
                 reset_peak=lambda: None,  # reset_stalls() zeroes ring_peak_local itself
             )
 

@@ -1,14 +1,14 @@
 # RiskCrossCheckOp
 
 The CPU twin of every validated GPU risk window. Each validated `RiskUpdate` carries a host
-copy of its window; the operator recomputes it with `cpu_window` in one spawned worker
+copy of its window. The operator recomputes it with `cpu_window` in one worker
 (pinned, BLAS threads tuned over {1, 2, 4, 8, all}) and emits the comparison with the GPU
 result. The dashboard's live CPU/GPU speedup (`rolling_timing`) comes from these pairs;
 separate CPU-only and GPU-only runs of the same workers give the separate-runs speedup
 ([methodology](../../docs/METHODOLOGY.md#separate-cpu-only-and-gpu-only-benchmark)).
 
 ```text
-risk (validated RiskUpdate) → FIFO → spawned cpu_window → comparison (RiskComparison)
+risk (validated RiskUpdate) → FIFO → cpu_window → comparison (RiskComparison)
 ```
 
 Processor: `holoscan_finance.analytics.crosscheck.CpuCrossCheck`. The agreement rules are
@@ -36,7 +36,8 @@ Contract: `OnClock(poll_period_us).input(risk, DrainAll())`.
 | `cpu_threads` | int | `0` | BLAS threads; `0` tunes over {1, 2, 4, 8, all} once per universe: the fewest threads within 10% of the fastest steady one-bar slide of a full window of its width, timed in a second pass |
 | `full_window_bars` | int | `60` | bars of a full window (engine capacity, and the window the tuning times) |
 | `poll_period_us` | int | `5000` | the poll clock |
-| `worker_cpus` | list | `[]` | CPUs of the worker (`pin_worker`); `[]` inherits. The apps pass `CpuSets.worker` |
+| `worker_mode` | str | `"auto"` | `thread` runs in the same process, `process` spawns a child. `auto` uses a thread when the GIL is disabled and a process otherwise. |
+| `worker_cpus` | list | `[]` | CPUs of the worker. `[]` inherits. The apps pass `CpuSets.worker` |
 | `directory` | `Ref` | `Ref()` | `Ref(Knob[FeedDirectory])`: the worker tunes for each new universe as its manifest arrives, while idle, long before the first window, and `start()` tunes a universe registered before the graph runs (`replay`, whose drain starts with its source) and returns once that is done, so no GPU result waits for the tuning; empty: it tunes at the universe's first validated window |
 | `stats` | `Ref` | `Ref()` | `Ref(RiskStats)`: writes `crosschecks_submitted` and `crosschecks_done` only; private if empty |
 
@@ -47,8 +48,7 @@ Contract: `OnClock(poll_period_us).input(risk, DrainAll())`.
 - Out: `lossless(2)` to a `CallbackSinkOp` (`ResultsStore.on_comparison`) in the same lane;
   that callback publishes the comparison and then releases the gate.
 - Lane: the entry operator of `crosscheck`.
-- Threads: the spawned worker process and the pool's management thread. The worker is spawned
-  and pinged in `start()`.
+- The worker starts and answers a ping in `start()`.
 
 ## Example
 

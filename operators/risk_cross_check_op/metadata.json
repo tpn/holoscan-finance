@@ -2,7 +2,7 @@
   "$schema": "urn:holoscan:operator:v1",
   "operator": {
     "name": "RiskCrossCheckOp",
-    "description": "CPU recomputation of validated GPU risk windows in a pinned, BLAS-tuned spawned worker, with the CPU/GPU agreement check.",
+    "description": "CPU recomputation of validated GPU risk windows in a worker thread or process, with the CPU/GPU agreement check.",
     "authors": [
       {
         "name": "Bruce Hashemian",

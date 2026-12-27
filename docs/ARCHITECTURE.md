@@ -85,7 +85,7 @@ flowchart LR
         decode -->|"events · BLOCKING/16"| bars
     end
     subgraph analytics["lane analytics"]
-        risk["risk<br/>RollingRiskOp(executor=process)"]
+        risk["risk<br/>RollingRiskOp(background worker)"]
         publish["publish<br/>CallbackSinkOp"]
         risk -->|"risk · BLOCKING/8"| publish
     end
@@ -93,9 +93,10 @@ flowchart LR
 ```
 
 The `crosscheck` and `topics` lanes are the same as above. On host front ends the analytics
-run in spawned worker processes (`gpu_window`, `cpu_window`): Python decode keeps the GIL
-busy, so separate processes let SciPy and the GPU engine run independently of that work. The
-worker keeps the window it analyzed last, so risk sends it only each window's new bars.
+run in background workers. With the GIL on, `auto` spawns a separate process to isolate
+analytics from Python decode. With the GIL off it starts one worker thread and shares
+immutable snapshots. Each worker keeps its last window so only new bars have to travel
+on a slide. See [free threading](FREE_THREADING.md) for placement and measurements.
 A spawned worker re-imports the application's top-level imports (Holoscan, FastAPI) once,
 when its pool starts in the operator's `start()`; the example applications keep all work under
 `main()`, so nothing runs twice. In host `compare` mode the CPU cross-check of a window
@@ -161,7 +162,7 @@ compile either. This is why a sink fed only from another lane gets its own lane,
 | `app` | `all − reserved`; every pipeline thread |
 | `ingest` | `--ingest-cpus`, else `app`; the `ingest` lane's `ThreadPlacement` (with `BUSY_POLL` only under `--ingest-busy-poll`) |
 | `helper` | `app`, minus `ingest` only when a busy-polled ingest set is carved out; every other lane, the drain and receiver threads. The main thread is masked to it before `run_async` (and earlier threads are swept off `all − helper`), so everything created later inherits it: uvicorn, the stall heartbeat, CuPy and the runtime's own threads |
-| `worker` | `helper`; spawned analytics workers pin themselves to it |
+| `worker` | `helper`; background workers pin the spawned process or the individual worker thread to it |
 
 The runtime never re-applies a lane's placement, so a mask change made in `start()` would
 persist. `daqiri_init` therefore runs inside `thread_mask(...)`, which saves the lane's
@@ -264,7 +265,7 @@ Operators never complete or stop the run themselves.
 | --- | --- | --- | --- |
 | 1 | Lossless 200,000 packets/s (6M entries/s) on GPUDirect | 131,072-entry batches, 4,096-packet / 20 ms bursts, 114,688 NIC buffers, a 1M-slot ring, zero-copy staging, the native drain; source and bars in one lane | NIC run (with approval); NIC-free bench `paced` and `throughput` (≥ 2× line rate) |
 | 2 | A GIL-free native drain | `daqiri_drain.cpp`, built before `daqiri_init`; ring rows released only after decode synchronized, in order; bursts never wrap | `library/test_gpu_ingest_pull.py`, `gpu/test_gpu_ingest.py` |
-| 3 | No market data on the CPU in GPU mode | only headers, counters, a 250 ms symbol snapshot and results cross to the host; GPU front ends with CPU analytics are rejected | `app/test_cli.py`, `operators/test_quote_bars_op.py` |
+| 3 | GPU data path by default | decode and bars stay on device. Explicit process workers and CPU validation stage returns on the host. GPU front ends with CPU analytics are rejected | `app/test_cli.py`, `operators/test_quote_bars_op.py` |
 | 4 | Latest-only windows; bars never block; bounded analysis rate | `DROP_OLDEST/1` window edge; a one-window slot polled every 250 µs with the minimum interval enforced in the operator | plan rules; `graphs/test_latest_only.py`; `graphs/test_risk_pickup_latency.py` |
 | 5 | GPU decode and bars bit-identical to the CPU | one kernel source and fixed compile flags; the bar and record classes shared with the CPU reference; one host copy of the sequence rules | `gpu/*`; `gpu_validate`; bench `--check` |
 | 6 | Generation, sequence and stale semantics | decode reads the directory immediately before decoding; bars reset on a new generation; replay loops register fresh ports | `library/test_sequence.py`, `test_accounting.py`, `control/test_directory.py` |

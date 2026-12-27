@@ -9,6 +9,7 @@ on the GPU."""
 from __future__ import annotations
 
 import gc
+import sys
 import threading
 
 import numpy as np
@@ -273,10 +274,16 @@ def check_no_collection_starts_while_a_window_is_timed(backend, monkeypatch, xp=
     monkeypatch.setattr(CovarianceEngine, "_window", window)
     threshold = gc.get_threshold()
     gc.callbacks.append(callback)
-    gc.set_threshold(1, 1000, 1000)
+    # Both free-threaded collectors use threshold1=0 for immediate scheduling.
+    gc.set_threshold(1, 0 if "t" in sys.abiflags else 1000, 1000)
     try:
         for end in (*range(20, 31), 40):  # slides, then a rebuild
             engine.update(None, np.arange(end - 20, end), parts=parts[end - 20 : end])
+            if "t" in sys.abiflags and not starts:
+                # Free-threaded builds batch allocation accounting. Cross a batch
+                # boundary outside the timed region to trigger automatic collection.
+                pressure = [[] for _ in range(2048)]
+                del pressure
     finally:
         gc.set_threshold(*threshold)
         gc.callbacks.remove(callback)

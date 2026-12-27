@@ -208,6 +208,10 @@ def test_process_executor_round_trip():
         np.testing.assert_array_equal(update.rows_host, np.stack(w.parts))
         assert update.result["threads"] == 1 and update.result["method"] == "rebuild"
         assert r.stats.last_window_key == (1, 20) and r.stats.analyzed == 1
+        gate.release()
+        r.offer(w)
+        again = _wait_for_update(r)
+        np.testing.assert_array_equal(again.result["annual_vol"], update.result["annual_vol"])
     finally:
         r.stop()
 
@@ -238,10 +242,19 @@ def test_a_worker_that_died_while_idle_is_recorded_like_a_failed_job():
     run) but void the claim and stop analyzing, as a failed job does."""
     pytest.importorskip("threadpoolctl")
     gate = CrossCheckGate()
-    r = RollingRisk(backend="cpu", executor="process", cpu_threads=1, cross_check=True, gate=gate)
+    r = RollingRisk(
+        backend="cpu",
+        executor="process",
+        worker_mode="process",
+        cpu_threads=1,
+        cross_check=True,
+        gate=gate,
+    )
     r.start()
     try:
-        os.kill(r._pool.submit(workers.ping).result(timeout=60), signal.SIGKILL)
+        pid = r._pool.submit(workers.ping).result(timeout=60)
+        assert pid != os.getpid()
+        os.kill(pid, signal.SIGKILL)
         time.sleep(0.5)  # the pool's manager thread marks it broken
         r.offer(window(20))
         deadline = time.monotonic() + 60

@@ -14,6 +14,7 @@ the NIC-buffer model's drops show up as sequence gaps. Pacing is a separate timi
 from __future__ import annotations
 
 import ctypes
+import sys
 import time
 import weakref
 
@@ -27,6 +28,7 @@ from holoscan_finance.app.drained import DrainedCondition
 from holoscan_finance.equity.manifest import validate_manifest
 from holoscan_finance.equity.mapping import PROTOCOL, TIMEZONE, day_start_ns, decode_packet
 from holoscan_finance.equity.synthetic import synthetic_stream
+from holoscan_finance.ingest.drains import DeviceReplayDrain
 from holoscan_finance.marketdata.framing import udp_frame, write_pcap
 from holoscan_finance.marketdata.sbe_codec import packet_count
 from holoscan_finance.operators import GpuSbeReplaySourceOp, QuoteBarsOp
@@ -232,7 +234,7 @@ def test_looped_passes_reach_the_bars_under_their_own_generation(capture):
     assert bars_stats.counters.events == len(host_events(units))  # the last pass only
 
 
-def test_nic_buffer_drops_show_up_as_sequence_gaps(capture):
+def test_nic_buffer_drops_show_up_as_sequence_gaps(capture, monkeypatch):
     path, units = capture
 
     def stall(stats: IngestStats) -> None:
@@ -244,7 +246,21 @@ def test_nic_buffer_drops_show_up_as_sequence_gaps(capture):
             time.sleep(0.001)
         ctypes.PyDLL(None).usleep(40_000)
 
-    batches, stats = replay(path, pps=20000, nic_bufs=600, during=stall)
+    during = stall
+    if not getattr(sys, "_is_gil_enabled", lambda: True)():
+        # PyDLL cannot block a peer without the GIL. Stall the replay drain itself
+        # after publishing the first burst, leaving the NIC model and clock intact.
+        gather = DeviceReplayDrain._gather_burst
+
+        def delayed(self, stream, f, *args):
+            ok = gather(self, stream, f, *args)
+            if f == 0:
+                time.sleep(0.04)
+            return ok
+
+        monkeypatch.setattr(DeviceReplayDrain, "_gather_burst", delayed)
+        during = None
+    batches, stats = replay(path, pps=20000, nic_bufs=600, during=during)
     dropped = stats.replay["nic_dropped"]
     assert dropped > 0 and stats.packets + dropped == 2000 and stats.ring_dropped == 0
     sequences = {int(s) for b in batches for s in b.sequence}

@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Rolling-analytics microbenchmark: per-window calculation time of the GPU and CPU engines.
 
-Each backend runs the code path an application runs, in this process:
+Each backend runs the code path an application runs. ``--worker-mode auto`` uses a
+thread without the GIL and a spawned process with it for each background worker.
 
 - ``gpu``: ``RollingRisk(gpu, inline)`` on a ``BarWindow`` of per-bar CuPy vectors, as
   ``RollingRiskOp`` analyzes the device-resident window of the GPU front ends;
-- ``gpu-host``: ``workers.gpu_window`` on host rows, the spawned GPU worker of the host
+- ``gpu-host``: ``workers.gpu_window`` on host rows, the GPU worker of the host
   front ends;
 - ``cpu``: ``workers.cpu_window``, the CPU worker of CPU-only runs, with its BLAS thread
   tuning.
@@ -31,7 +32,7 @@ allocation). Each backend runs it back to back, then with ``--cadence-ms`` idle 
 every window (270 ms, the live cadence at 75,000 observations/s; 0 skips that pass;
 ``--cadence-cycles`` sets its cycles). The ``compare`` backend runs compare mode's two
 processors: ``RollingRisk`` validating every window on the GPU (as ``gpu``) and
-``CpuCrossCheck``'s spawned CPU worker recomputing it, one validated window at a time as
+``CpuCrossCheck``'s CPU worker recomputing it, one validated window at a time as
 the gate keeps them; it reports both engines' times per kind and checks every pair
 (agreement and matched work). The CPU workers are tuned for the universe before the first
 window, as the example applications tune them when the manifest arrives. With ``--check`` the
@@ -47,7 +48,7 @@ directory (``tools.synth``; the day's bars at the default bar settings, built wi
 host ``QuoteBars``; ``--save-returns`` keeps them as such an ``.npz``), from mid-session,
 shuffled, and time-shifted copies above its width. ``--gap-ms`` sleeps between windows
 (the live cadence at 75,000 obs/s is about 270 ms); ``--compete-us`` adds a Python thread
-that takes the interpreter lock for that long every 500 µs. ``--check`` compares every
+that runs for that long every 500 µs. ``--check`` compares every
 window of every backend with an explicit NumPy oracle and every GPU result with the CPU
 result (``agreement``).
 
@@ -60,7 +61,7 @@ result (``agreement``).
 
 Reported per size and backend (and phase or kind): the engine's own ``milliseconds`` (the
 dashboard's calculation time) and the wall time of the call (``compare``: the validated
-window's round trip, both engines and the worker's interprocess transfer), p50 / p99 / mean
+window's round trip, both engines and the worker handoff), p50 / p99 / mean
 / max. CuPy is imported only by the GPU backends.
 """
 
@@ -74,6 +75,7 @@ import platform
 import sys
 import threading
 import time
+from contextlib import contextmanager
 
 import numpy as np
 
@@ -82,6 +84,7 @@ from ..analytics.agreement import agreement, compare_results
 from ..analytics.rolling import RollingRisk
 from ..marketdata.covariance import slide
 from ..payloads import BarWindow
+from ..telemetry.stalls import runtime_info
 
 BARS = 60
 BAR_SECONDS = 5
@@ -223,7 +226,7 @@ def oracle_agrees(rows: np.ndarray, result: dict, bar_seconds: int) -> bool:
 
 
 class Competitor:
-    """A Python thread holding the interpreter lock ``busy_us`` every 500 µs."""
+    """A Python thread busy for ``busy_us`` every 500 µs."""
 
     def __init__(self, busy_us: float) -> None:
         self._busy_s, self._stop = busy_us / 1e6, threading.Event()
@@ -260,10 +263,10 @@ def phases() -> list[tuple[str, int, int]]:
 PHASE_BARS = max(end for _, _, end in phases())
 
 
+@contextmanager
 def caller(backend: str, r: np.ndarray, times: np.ndarray, args):
-    """``(call(generation, a, b) -> result, stop)``: bars ``a..b-1`` as one window of
+    """``call(generation, a, b) -> result``: bars ``a..b-1`` as one window of
     ``backend``, the way the application hands it over."""
-    workers.reset()
     if backend == "gpu":
         import cupy as cp
 
@@ -278,48 +281,59 @@ def caller(backend: str, r: np.ndarray, times: np.ndarray, args):
             risk.offer(window)
             return risk.poll().result
 
-        return call, risk.stop
-    sent = [None]  # the worker's window: generation, times
+        try:
+            yield call, "inline"
+        finally:
+            risk.stop()
+        return
+
+    # Private benchmark data is immutable throughout the worker's lifetime. Only the
+    # process executor has to serialize each slice.
+    r.flags.writeable = False
+    sent = None  # the worker's window: generation, times
 
     def new_rows(generation: int, a: int, b: int) -> np.ndarray:
         """The window's new bars when it slides from the one sent last, else all of it."""
-        step = None
-        if sent[0] is not None and sent[0][0] == generation:
-            step = slide(sent[0][1], times[a:b])
-        sent[0] = (generation, times[a:b])
+        nonlocal sent
+        step = slide(sent[1], times[a:b]) if sent is not None and sent[0] == generation else None
+        sent = (generation, times[a:b])
         return r[a:b] if step is None else r[b - step[1] : b]
 
-    if backend == "gpu-host":
+    gpu = backend == "gpu-host"
+    fn = workers.gpu_window if gpu else workers.cpu_window
+    device = args.gpu_device if gpu else None
+    with workers.RiskWorker(worker_mode=args.worker_mode, gpu_device=device) as worker:
+        if not gpu:
+            # Tune for the universe before its first window, as on manifest arrival.
+            worker.submit(
+                workers.tune_cpu, r.shape[1], BARS, BAR_SECONDS, args.cpu_threads
+            ).result()
 
         def call(generation: int, a: int, b: int) -> dict:
             rows = new_rows(generation, a, b)
-            return workers.gpu_window(
-                rows, times[a:b], generation, BAR_SECONDS, args.gpu_device, BARS
-            )
+            return worker.submit(
+                fn,
+                rows,
+                times[a:b],
+                generation,
+                BAR_SECONDS,
+                device if gpu else args.cpu_threads,
+                BARS,
+            ).result()
 
-    else:
-        # Tuned for the universe before its first window, as the manifest has it tuned.
-        workers.tune_cpu(r.shape[1], BARS, BAR_SECONDS, args.cpu_threads)
-
-        def call(generation: int, a: int, b: int) -> dict:
-            rows = new_rows(generation, a, b)
-            return workers.cpu_window(
-                rows, times[a:b], generation, BAR_SECONDS, args.cpu_threads, BARS
-            )
-
-    return call, lambda: None
+        yield call, worker.mode
 
 
+@contextmanager
 def compare_caller(r: np.ndarray, times: np.ndarray, args):
-    """``(call(generation, a, b) -> RiskComparison, stop)``: compare mode's processors, the
+    """``call(generation, a, b) -> RiskComparison``: compare mode's processors, the
     GPU ``RollingRisk`` validating every window and ``CpuCrossCheck`` recomputing it in its
-    spawned worker (tuned for the universe first), one validated window at a time."""
+    worker (tuned for the universe first), one validated window at a time."""
     import cupy as cp
 
     from ..analytics.crosscheck import CpuCrossCheck
     from ..control.gate import CrossCheckGate
 
-    workers.reset()
     cp.cuda.Device(args.gpu_device).use()
     parts = [cp.asarray(row) for row in r]
     cp.cuda.Device(args.gpu_device).synchronize()
@@ -332,13 +346,12 @@ def compare_caller(r: np.ndarray, times: np.ndarray, args):
         gate=gate,
         full_window_bars=BARS,
     )
-    xc = CpuCrossCheck(bar_seconds=BAR_SECONDS, cpu_threads=args.cpu_threads, full_window_bars=BARS)
-    risk.start()
-    xc.start()
-    xc.prepare(r.shape[1])  # as the manifest has it tuned
-    while xc.tuning_pending:
-        xc.poll()
-        time.sleep(0.001)
+    xc = CpuCrossCheck(
+        bar_seconds=BAR_SECONDS,
+        cpu_threads=args.cpu_threads,
+        full_window_bars=BARS,
+        worker_mode=args.worker_mode,
+    )
 
     def call(generation: int, a: int, b: int):
         risk.offer(BarWindow(tuple(parts[a:b]), times[a:b], generation, b, 0, device=True))
@@ -351,11 +364,14 @@ def compare_caller(r: np.ndarray, times: np.ndarray, args):
         gate.release()  # as publishing the comparison does
         return comparison
 
-    def stop() -> None:
+    risk.start()
+    try:
+        xc.start()
+        xc.prepare(r.shape[1], wait=True)
+        yield call, xc.stats.crosscheck_worker_mode
+    finally:
         risk.stop()
         xc.stop()
-
-    return call, stop
 
 
 def timed(call, backend: str, args, gap_ms: float | None = None):
@@ -386,24 +402,26 @@ def timed(call, backend: str, args, gap_ms: float | None = None):
 def run_backend(backend: str, r: np.ndarray, times: np.ndarray, slides: int, args) -> tuple:
     """Every window of one backend: ``(stats, results)``; results only with ``--check``."""
     generation = int(time.monotonic_ns())  # a fresh generation: the workers start over
-    call, stop = caller(backend, r, times, args)
-    run = timed(call, backend, args)
     first = None
     engine_inc, wall_inc, engine_rebuild, results = [], [], [], []
-    for k in range(slides + 1):
-        result, wall = run(k, generation, k, k + BARS)
-        if k == 0:
-            first = dict(engine_ms=result["milliseconds"], wall_ms=wall, method=result["method"])
-        elif result["method"] == "incremental":
-            engine_inc.append(result["milliseconds"])
-            wall_inc.append(wall)
-        else:
-            engine_rebuild.append(result["milliseconds"])
-        if args.check:
-            results.append(result)
-    stop()
+    with caller(backend, r, times, args) as (call, mode):
+        run = timed(call, backend, args)
+        for k in range(slides + 1):
+            result, wall = run(k, generation, k, k + BARS)
+            if k == 0:
+                first = dict(
+                    engine_ms=result["milliseconds"], wall_ms=wall, method=result["method"]
+                )
+            elif result["method"] == "incremental":
+                engine_inc.append(result["milliseconds"])
+                wall_inc.append(wall)
+            else:
+                engine_rebuild.append(result["milliseconds"])
+            if args.check:
+                results.append(result)
     stats = dict(
         eligible=result["eligible"],
+        worker_mode=mode,
         first_window=first,
         engine_ms=summary(engine_inc),
         wall_ms=summary(wall_inc),
@@ -419,24 +437,24 @@ def run_phases(backend: str, r: np.ndarray, times: np.ndarray, args) -> tuple:
     """``--phases`` generations of one backend: ``(stats per phase, results)``. The first
     generation's first window allocates the universe's workspaces and is reported apart
     (``allocate``); results (``--check``) of the first generation only."""
-    call, stop = caller(backend, r, times, args)
-    run = timed(call, backend, args)
     engine, wall, methods, results = {}, {}, {}, []
     k = 0
-    for g in range(args.phases):
-        generation = int(time.monotonic_ns())
-        for phase, a, b in phases():
-            result, w = run(k, generation, a, b)
-            k += 1
-            name = "allocate" if (g, phase) == (0, "first") else phase
-            engine.setdefault(name, []).append(result["milliseconds"])
-            wall.setdefault(name, []).append(w)
-            methods.setdefault(name, set()).add(result["method"])
-            if args.check and g == 0:
-                results.append(result)
-    stop()
+    with caller(backend, r, times, args) as (call, mode):
+        run = timed(call, backend, args)
+        for g in range(args.phases):
+            generation = int(time.monotonic_ns())
+            for phase, a, b in phases():
+                result, w = run(k, generation, a, b)
+                k += 1
+                name = "allocate" if (g, phase) == (0, "first") else phase
+                engine.setdefault(name, []).append(result["milliseconds"])
+                wall.setdefault(name, []).append(w)
+                methods.setdefault(name, set()).add(result["method"])
+                if args.check and g == 0:
+                    results.append(result)
     stats = {
         name: dict(
+            worker_mode=mode,
             engine_ms=summary(engine[name]),
             wall_ms=summary(wall[name]),
             methods=sorted(methods[name]),
@@ -456,8 +474,6 @@ def run_kinds(
     engine milliseconds (``compare``: the GPU's and its CPU twin's) and the call's, and the
     work every window did; the results of the first ``--check-cycles`` cycles (``--check``)."""
     compare = backend == "compare"
-    call, stop = compare_caller(r, times, args) if compare else caller(backend, r, times, args)
-    run = timed(call, backend, args, gap_ms)
     sides = ("gpu", "cpu") if compare else ("engine",)
     engine = {side: {kind: [] for kind, _, _ in KINDS} for side in sides}
     wall = {kind: [] for kind, _, _ in KINDS}
@@ -465,7 +481,9 @@ def run_kinds(
     warmup, kept = {}, {side: [] for side in sides}
     agreed = matched = 0
     k = 0
-    try:
+    context = compare_caller(r, times, args) if compare else caller(backend, r, times, args)
+    with context as (call, mode):
+        run = timed(call, backend, args, gap_ms)
         for cycle in range(cycles + 1):
             generation = int(time.monotonic_ns())  # a new generation: every engine resets
             for kind, a, b in KINDS:
@@ -489,8 +507,6 @@ def run_kinds(
                 if args.check and cycle <= args.check_cycles:
                     for side, x in zip(sides, results):
                         kept[side].append(x)
-    finally:
-        stop()
     unit = {side: "engine_ms" if side == "engine" else f"{side}_ms" for side in sides}
     stats = dict(
         kinds={
@@ -501,6 +517,7 @@ def run_kinds(
             )
             for kind, _, _ in KINDS
         },
+        worker_mode=mode,
         warmup=warmup,
         eligible=results[0]["eligible"],
     )
@@ -598,6 +615,7 @@ def run(args: argparse.Namespace) -> dict:
                 report["verdict"] = verdict(report)
             else:
                 report["sizes"][size] = run_size(size, backends, args)
+            report["host"].update(runtime_info())
             if args.out:
                 with open(args.out, "w") as f:
                     json.dump(report, f, indent=1)
@@ -734,7 +752,14 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--gap-ms", type=float, default=0.0, help="idle time between windows")
-    p.add_argument("--compete-us", type=float, default=0.0, help="GIL load every 500 µs")
+    p.add_argument("--compete-us", type=float, default=0.0, help="Python load every 500 µs")
+    p.add_argument(
+        "--worker-mode",
+        choices=workers.WORKER_MODES,
+        default="auto",
+        help="cpu, gpu-host and compare CPU worker: auto uses a thread without the GIL "
+        "and a spawned process with it. The device-resident gpu benchmark stays inline.",
+    )
     p.add_argument("--cpu-threads", type=int, default=0, help="cpu BLAS threads; 0 tunes")
     p.add_argument("--gpu-device", type=int, default=0)
     p.add_argument("--check", action="store_true", help="oracle and CPU/GPU agreement")
